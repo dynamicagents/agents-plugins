@@ -14,8 +14,8 @@ npm install @dynamicagents/agents-plugins
 > **`@dynamicagents/agents-plugins`** (this) ·
 > [`create-dynamicagents`](https://github.com/dynamicagents/create-dynamicagents) (scaffolds an agent that composes them: `npm create dynamicagents`).
 >
-> Renamed from `@dynamicagents/plugins` at 0.22.0, with no other change. Replace the dependency and
-> every import specifier, and take `@dynamicagents/agents-core` 0.22 with it; the subpaths are the same.
+> Coming from `@dynamicagents/plugins`: the subpaths are the same, so replace the dependency and
+> every import specifier, and take `@dynamicagents/agents-core` at the range [`package.json`](package.json) peers on.
 
 ---
 
