@@ -3,7 +3,7 @@ import {
   type ArtifactEntryDetail,
   type ChecklistItem,
   type EntrySection
-} from "@dynamicagents/core/artifacts";
+} from "@dynamicagents/agents-core/artifacts";
 import type { ClaudeCodeEvent, ClaudeCodeResult } from "./events.js";
 import { str } from "./json.js";
 

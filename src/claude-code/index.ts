@@ -1,5 +1,5 @@
 /**
- * `@dynamicagents/plugins/claude-code` — sub-agents that run the Claude Code CLI.
+ * `@dynamicagents/agents-plugins/claude-code` — sub-agents that run the Claude Code CLI.
  *
  * ## Why this exists
  *
@@ -25,7 +25,7 @@
  * sandbox's egress rule, {@link claudeCodeEgress}, swaps in a real
  * credential on the Worker side, leased from the pool the sandbox object holds
  * ({@link credentialHost}). The image's daemon runs
- * `@dynamicagents/plugins/claude-code/daemon`'s CLI.
+ * `@dynamicagents/agents-plugins/claude-code/daemon`'s CLI.
  *
  * ## The 5-hour and weekly limits are routed around, not predicted
  *

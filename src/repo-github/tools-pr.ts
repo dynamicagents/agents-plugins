@@ -2,7 +2,7 @@ import { action, type Action } from "@cloudflare/think";
 import { tool } from "ai";
 import type { ToolSet } from "ai";
 import { z } from "zod";
-import { sha256Hex } from "@dynamicagents/core";
+import { sha256Hex } from "@dynamicagents/agents-core";
 import {
   actionTask,
   GITHUB_ACTION_TIMEOUT_MS,

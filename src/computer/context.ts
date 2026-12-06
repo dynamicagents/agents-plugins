@@ -1,4 +1,4 @@
-import { withAbort } from "@dynamicagents/core";
+import { withAbort } from "@dynamicagents/agents-core";
 import type { SandboxAdvisory } from "../sandbox/advisory.js";
 import { DEFAULT_EXEC_TIMEOUT_MS } from "../sandbox/exec.js";
 import { SANDBOX_ROOT } from "../sandbox/header.js";

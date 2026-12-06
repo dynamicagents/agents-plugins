@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { makeDoHelpers } from "@dynamicagents/core/testing";
+import { makeDoHelpers } from "@dynamicagents/agents-core/testing";
 import type {
   TestSandboxDO,
   TestSandboxGitDO,

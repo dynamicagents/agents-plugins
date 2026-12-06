@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { ENTRY_SECTION_MAX_CHARS } from "@dynamicagents/core/artifacts";
+import { ENTRY_SECTION_MAX_CHARS } from "@dynamicagents/agents-core/artifacts";
 import {
   apiErrorCard,
   initCard,

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { ToolSet } from "ai";
-import { assemblePlugins, PluginSetupError } from "@dynamicagents/core";
+import { assemblePlugins, PluginSetupError } from "@dynamicagents/agents-core";
 import type { SandboxAdvisory } from "../sandbox/advisory.js";
 import type { ComputerClient } from "./client.js";
 import {

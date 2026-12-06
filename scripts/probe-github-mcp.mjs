@@ -170,7 +170,7 @@ const call = (session, name, args, opts = {}) =>
     { ...opts, session }
   );
 
-/** The text block, which is the contract — see the content-block reader in `@dynamicagents/core/mcp`. */
+/** The text block, which is the contract — see the content-block reader in `@dynamicagents/agents-core/mcp`. */
 const parsed_ = ({ envelope }) => {
   const text = (envelope?.result?.content ?? [])
     .filter((b) => b.type === "text")

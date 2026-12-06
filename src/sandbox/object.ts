@@ -7,12 +7,12 @@ import {
   type ContainerMessage,
   type ContainerOperationResult
 } from "agents/harness/container";
-import { sha256Hex } from "@dynamicagents/core";
+import { sha256Hex } from "@dynamicagents/agents-core";
 import {
   installLifecycle,
   type GuardedLifecycle,
   type LifecycleJobContext
-} from "@dynamicagents/core/alarm";
+} from "@dynamicagents/agents-core/alarm";
 import {
   DirectoryBackup,
   Files,
@@ -166,7 +166,7 @@ export interface SnapshotSeed {
 /**
  * What the object wakes for, each a host job under its own id, so pushing the id
  * again moves it. Prefixed because a job id is unique across every owner on the
- * lifecycle, the harness included; `@dynamicagents/core/alarm` says why.
+ * lifecycle, the harness included; `@dynamicagents/agents-core/alarm` says why.
  */
 const WAKES = {
   sandboxIdle: "sandbox:idle",

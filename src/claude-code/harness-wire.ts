@@ -1,4 +1,4 @@
-import type { NoteData } from "@dynamicagents/core/subagent";
+import type { NoteData } from "@dynamicagents/agents-core/subagent";
 import type { ClaudeCodeResult, RateLimitInfo } from "./events.js";
 
 /**

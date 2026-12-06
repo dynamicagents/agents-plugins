@@ -1,5 +1,5 @@
 import { createExecTool } from "@cloudflare/computer/tools/ai-sdk";
-import { withAbort } from "@dynamicagents/core";
+import { withAbort } from "@dynamicagents/agents-core";
 import { tool } from "ai";
 import type { ToolSet } from "ai";
 import type { CommandHandle } from "./client.js";

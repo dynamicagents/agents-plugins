@@ -1,16 +1,16 @@
-# `@dynamicagents/plugins/worktrees`
+# `@dynamicagents/agents-plugins/worktrees`
 
 A checkout of its own for each writing sub-agent, kept on its branch afterwards for the
 parent to read, push and continue.
 
 ```ts
-import { repo } from "@dynamicagents/plugins/repo-github";
+import { repo } from "@dynamicagents/agents-plugins/repo-github";
 import {
   sqlPoolStore,
   subtaskWorkspaces,
   worktreeSwitch,
   type WorktreeCopy
-} from "@dynamicagents/plugins/worktrees";
+} from "@dynamicagents/agents-plugins/worktrees";
 
 const copy: WorktreeCopy = {
   noCheckout:

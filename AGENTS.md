@@ -1,4 +1,4 @@
-# AGENTS.md — working in `@dynamicagents/plugins`
+# AGENTS.md — working in `@dynamicagents/agents-plugins`
 
 `README.md` covers what a plugin is, which file you edit, how to write one and
 how to test it. This file holds the conventions that are not about any one
@@ -101,7 +101,7 @@ rather than against the manifest.
 
 `/repo-github` reads GitHub through its **hosted MCP server**, from the Worker, with the
 deployment's token as `Authorization: Bearer`. The transport is not here:
-`@dynamicagents/core/mcp` holds it, over the official `@modelcontextprotocol/client`,
+`@dynamicagents/agents-core/mcp` holds it, over the official `@modelcontextprotocol/client`,
 and core is where the protocol decisions are explained. `src/repo-github/mcp.ts` is the
 policy that is GitHub's, and two things in it are policy rather than configuration:
 
@@ -150,12 +150,12 @@ it as an override and only the shape tests read from the file.
 ## Why `vitest` stays a major behind
 
 **This suite passing on the newest vitest is not the test.** It runs through the
-Cloudflare Workers pool, as core's and starter's do, and on vitest 5 that pool
+Cloudflare Workers pool, as core's and coding-agents' do, and on vitest 5 that pool
 crashes workerd mid-run, so the test file it was running goes unreported.
 
 **What this suite does under that crash is measured rather than assumed.** Run on
 the vitest 5 line against a copy of this repository, it lost no worker to the crash,
-with the module cache cold, warm and disabled, while core's and starter's suites
+with the module cache cold, warm and disabled, while core's and coding-agents' suites
 lost files in the same run. What held this package back was a different failure,
 since fixed upstream: the spec here that uses a `vi.mock` factory,
 `src/browser/index.spec.ts`, did not import at all, failing with
@@ -164,7 +164,7 @@ since fixed upstream: the spec here that uses a `vi.mock` factory,
 fixed by [`#16699`](https://github.com/cloudflare/workers-sdk/pull/16699), which
 names the `@cloudflare/vitest-plugin` release that carries it; the runs and the
 versions they were taken on are in
-[`#124`](https://github.com/dynamicagents/plugins/issues/124). Read both as a record
+[`#124`](https://github.com/dynamicagents/agents-plugins/issues/124). Read both as a record
 of those runs rather than a promise about a release nobody has run. What they settle
 is narrow and worth having: this suite is not the thing holding the pin.
 
@@ -247,8 +247,8 @@ depends on the account it ran on.
 1. `npm run probe:claude-code` passes;
 2. the same run with `--record`, then `npm test` against the new capture;
 3. both files committed in the round's PR, with the report of what changed;
-4. once that is on `main`, starter moves its image pin, and starter's `npm run check`
-   fails until the two agree.
+4. once that is on `main`, a deployment that pins the image (Looping-AI/coding-agents
+   does) moves its pin, and its `npm run check` fails until the two agree.
 
 If the probe fails, the pin stays where it is and the round says which check failed.
 

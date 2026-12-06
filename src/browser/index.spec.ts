@@ -4,7 +4,7 @@ import {
   assemblePlugins,
   PLUGIN_CONTRACT_VERSION,
   PluginSetupError
-} from "@dynamicagents/core";
+} from "@dynamicagents/agents-core";
 import { freshSandbox } from "../../test/sandbox/do.js";
 import { browser } from "./index.js";
 import type { BrowserConfig } from "./index.js";

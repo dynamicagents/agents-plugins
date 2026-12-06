@@ -1,4 +1,4 @@
-import type { SubAgentSpec } from "@dynamicagents/core";
+import type { SubAgentSpec } from "@dynamicagents/agents-core";
 import { z } from "zod";
 
 /**

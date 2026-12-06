@@ -21,8 +21,8 @@ import { containerFor, fakeOf } from "./sandbox/fake-container.js";
 /**
  * The Worker under test.
  *
- * `@dynamicagents/plugins` is a library, not a Worker, and this file carries no
- * plugin *composition* — the app that composes plugins is `starter`. The
+ * `@dynamicagents/agents-plugins` is a library, not a Worker, and this file carries no
+ * plugin *composition*: that belongs to an app built on the package. The
  * sandboxes are here because `/sandbox` ships a Durable Object base class, so
  * the only way to exercise it is to bind a subclass, over a fake container.
  */

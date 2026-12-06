@@ -27,7 +27,7 @@
  * `packageManager` pin, then lockfiles in the order the plan lists them.
  */
 
-import { sha256Hex } from "@dynamicagents/core";
+import { sha256Hex } from "@dynamicagents/agents-core";
 
 /** Just enough of a workspace filesystem to inspect a checkout. */
 export interface InstallProbe {

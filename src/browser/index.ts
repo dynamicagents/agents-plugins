@@ -1,5 +1,5 @@
-import { definePlugin } from "@dynamicagents/core";
-import type { AgentPlugin } from "@dynamicagents/core";
+import { definePlugin } from "@dynamicagents/agents-core";
+import type { AgentPlugin } from "@dynamicagents/agents-core";
 import {
   Browser,
   DurableBrowserSessionStore,
@@ -9,7 +9,7 @@ import type { BrowserBinding, BrowserRunOptions } from "agents/browser";
 import { browserTool } from "agents/browser/ai-sdk";
 
 /**
- * `@dynamicagents/plugins/browser` — drive a real browser, via Cloudflare
+ * `@dynamicagents/agents-plugins/browser` — drive a real browser, via Cloudflare
  * Browser Run.
  *
  * One tool, `browser`: the model writes JavaScript that drives a persistent

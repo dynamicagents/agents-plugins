@@ -1,11 +1,11 @@
-# `@dynamicagents/plugins/scratch`
+# `@dynamicagents/agents-plugins/scratch`
 
 A throwaway git repository with no remote, for work that needs a container but
 not a checkout.
 
 ```ts
-import { scratch } from "@dynamicagents/plugins/scratch";
-import { sandboxExec } from "@dynamicagents/plugins/sandbox";
+import { scratch } from "@dynamicagents/agents-plugins/scratch";
+import { sandboxExec } from "@dynamicagents/agents-plugins/sandbox";
 
 scratch({
   // Runs in the container. Nothing here ever needs a credential.
