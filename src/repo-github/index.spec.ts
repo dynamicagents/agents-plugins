@@ -1553,6 +1553,182 @@ describe("reading GitHub over MCP", () => {
   });
 });
 
+/**
+ * A fine-grained token reaches one owner, so a deployment whose work spans
+ * organizations answers `token` per owner. What this plugin can get wrong is
+ * which owner it asks for, and reaching for another owner's token when the right
+ * one is missing.
+ */
+describe("a token per owner", () => {
+  const TOKENS: Record<string, string> = {
+    "looping-ai": "ghp_looping",
+    dynamicagents: "ghp_dynamic"
+  };
+
+  /** One plugin instance with a checkout in each organization: `/w/app` and `/w/lib`. */
+  function twoOrgs(
+    token: (owner: string) => string = (owner) => TOKENS[owner] ?? "",
+    results: GitStub = {}
+  ) {
+    const asked: string[] = [];
+    const set = surface({
+      exec: recorder().exec,
+      git: {
+        ...gitRecorder(results).git,
+        // Spelled as GitHub shows it, so the case the token is asked in is the
+        // plugin's doing.
+        origin: async (dir: string) =>
+          dir === "/w/app"
+            ? "https://github.com/Looping-AI/app"
+            : "https://github.com/dynamicagents/lib"
+      },
+      token: (owner) => {
+        asked.push(owner);
+        return token(owner);
+      },
+      tokenSecrets: ["GITHUB_TOKEN_LOOPING_AI", "GITHUB_TOKEN_DYNAMICAGENTS"]
+    });
+    return { set, asked };
+  }
+
+  it("reads each repository with its owner's token, on a connection of its own", async () => {
+    const { spy, mcpCalls } = mcpStub(FIXTURE);
+    try {
+      const { set, asked } = twoOrgs();
+      await run(set, "repo_pr_view", { dir: "/w/app", number: 7 });
+      await run(set, "repo_pr_view", { dir: "/w/lib", number: 7 });
+      await run(set, "repo_pr_view", { dir: "/w/app", number: 8 });
+
+      expect(new Set(asked)).toEqual(new Set(["looping-ai", "dynamicagents"]));
+      for (const call of mcpCalls) {
+        expect(call.headers.get("authorization")).toBe(
+          call.args.owner === "Looping-AI"
+            ? "Bearer ghp_looping"
+            : "Bearer ghp_dynamic"
+        );
+      }
+      expect(new Set(mcpCalls.map((c) => c.args.owner))).toEqual(
+        new Set(["Looping-AI", "dynamicagents"])
+      );
+      // One handshake per owner, not one per read and not one shared: a session
+      // opened under one organization's token is never reused under the other's.
+      const handshakes = (spy.mock.calls as [unknown, RequestInit?][]).filter(
+        ([, init]) =>
+          (JSON.parse(String(init?.body ?? "{}")) as { method?: string })
+            .method === "initialize"
+      );
+      expect(
+        handshakes.map(([, init]) =>
+          new Headers(init?.headers).get("authorization")
+        )
+      ).toEqual(["Bearer ghp_looping", "Bearer ghp_dynamic"]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("writes with the token of the repository's owner", async () => {
+    const spy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_input, init) =>
+        init?.method === "POST"
+          ? Response.json({
+              html_url: "https://github.com/Looping-AI/app/pull/1"
+            })
+          : Response.json([])
+      );
+    try {
+      const { set } = twoOrgs();
+      const result = await run(set, "repo_open_pr", {
+        dir: "/w/app",
+        head: "coder/x",
+        base: "main",
+        title: "t",
+        body: "b"
+      });
+
+      expect(result).toBe("https://github.com/Looping-AI/app/pull/1");
+      expect(spy).toHaveBeenCalledTimes(2);
+      for (const [, init] of spy.mock.calls as [unknown, RequestInit?][])
+        expect(new Headers(init?.headers).get("authorization")).toBe(
+          "Bearer ghp_looping"
+        );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    ["has none", () => ""],
+    [
+      "cannot read it",
+      () => {
+        throw new Error("GITHUB_TOKEN_LOOPING_AI is not set");
+      }
+    ]
+  ])(
+    "names the owner whose credential the host %s, and offers no other owner's",
+    async (_, missing) => {
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { spy } = mcpStub(FIXTURE);
+      try {
+        const { set } = twoOrgs((owner) =>
+          owner === "looping-ai" ? missing() : TOKENS[owner]!
+        );
+        const read = await run(set, "repo_pr_view", {
+          dir: "/w/app",
+          number: 7
+        });
+        const opened = await run(set, "repo_open_pr", {
+          dir: "/w/app",
+          head: "coder/x",
+          base: "main",
+          title: "t",
+          body: "b"
+        });
+
+        for (const result of [read, opened])
+          expect(result).toMatch(/no GitHub credential for looping-ai/);
+        // Nothing went out at all, so nothing went out as dynamicagents.
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+        error.mockRestore();
+      }
+    }
+  );
+
+  it("scrubs the token a failed push went out with", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { set } = twoOrgs(undefined, {
+        push: { ok: false, message: "remote: bad credential ghp_looping" }
+      });
+      await run(set, "repo_push", { dir: "/w/app", branch: "coder/x" });
+
+      const logged = JSON.stringify(error.mock.calls);
+      expect(logged).not.toContain("ghp_looping");
+      expect(logged).toContain("«token»");
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("asks core for the secrets the host's token reads", () => {
+    const plain = { exec: recorder().exec, git: gitRecorder().git };
+    expect(repo({ ...plain, token: () => TOKEN }).requires?.secrets).toEqual([
+      "GITHUB_TOKEN"
+    ]);
+    expect(
+      repo({
+        ...plain,
+        token: (owner) => TOKENS[owner] ?? "",
+        tokenSecrets: ["GITHUB_TOKEN_LOOPING_AI", "GITHUB_TOKEN_DYNAMICAGENTS"]
+      }).requires?.secrets
+    ).toEqual(["GITHUB_TOKEN_LOOPING_AI", "GITHUB_TOKEN_DYNAMICAGENTS"]);
+  });
+});
+
 describe("what the credential can reach", () => {
   it.each([
     "https://evil.example.com/o/r",

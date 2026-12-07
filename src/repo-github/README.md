@@ -207,8 +207,8 @@ What remains is not zero, and is worth naming precisely:
   push may target, never the repository — so whatever the credential can read or
   write, an agent talked into naming it can reach. That is deliberate: a repository
   allowlist here would block legitimate work like filing a pull request against a
-  dependency. It does mean the `GITHUB_TOKEN` should be fine-grained and scoped to
-  what the agent is actually for, because nothing below it will narrow it further.
+  dependency. It does mean the token should be fine-grained and scoped to what the
+  agent is actually for, because nothing below it will narrow it further.
 - **The host is trusted with the credential**, which is the point, but it moves the
   question rather than deleting it. A host that implements `git` by shelling out
   inside the container with the real token has undone all of the above, and this
@@ -216,6 +216,56 @@ What remains is not zero, and is worth naming precisely:
 - **With `api: true`, the API is not bounded here.** The egress reads nothing on
   `api.github.com`, so any process in the container can do through it whatever the
   account may: merge, approve, move a tag, write to the default branch.
+
+## A token per owner
+
+A fine-grained token reaches one resource owner, a user or an organization, and no
+other. A deployment whose work spans organizations holds one for each, and both
+halves of this plugin choose among them by the owner of the repository a call is
+about:
+
+```ts
+const TOKENS = {
+  dynamicagents: "GITHUB_TOKEN_DYNAMICAGENTS",
+  "looping-ai": "GITHUB_TOKEN_LOOPING_AI"
+};
+
+repo({
+  // ...
+  token: (owner) => env[TOKENS[owner]],
+  tokenSecrets: Object.values(TOKENS)
+});
+
+githubSandboxEgress({
+  tokenBinding: TOKENS,
+  api: true,
+  defaultOwner: "looping-ai"
+});
+```
+
+On the Worker, `token` is called with the owner, lowercase, at the moment of use, and
+an MCP connection is kept per owner, so a session opened under one organization's
+token is never reused under another's. `tokenSecrets` is what core checks is set
+before the agent starts.
+
+In the container, git's credential helper presents the one placeholder, and every path
+git asks for names its owner. `gh` presents `GH_TOKEN`, which is `defaultOwner`'s
+placeholder, and the egress reads the owner from a `/repos/{owner}/…` or
+`/orgs/{owner}/…` path before the placeholder. A GraphQL call names no owner in its
+path, so it acts as the owner its placeholder names: `GH_TOKEN_<OWNER>` holds each
+one's, uppercase with `-` as `_`, so `GH_TOKEN=$GH_TOKEN_DYNAMICAGENTS gh pr create`
+opens a pull request as the dynamicagents token. `githubPlaceholder(owner)` computes
+the same value on the host, for a session that should start on another owner.
+
+An owner none of that settles, or one with no token here, is refused with the owners
+there are, rather than given another owner's token. So is a repository of a third
+owner, for a credentialed request: a public one is still reachable anonymously, which
+is what git does for a clone until it is asked to authenticate.
+
+**The placeholders route; they protect nothing.** Any process in the container can
+present any of them, as it can present the one placeholder, so a sandbox holding a
+token for an owner can act as the deployment's account there whichever repository its
+task is about. Every owner in the map needs what the next section asks for.
 
 ## Protect the repositories
 
@@ -239,7 +289,7 @@ account may do, so make that as little as the work allows:
 - **Auto-merge off**, so that an approval never doubles as a merge.
 
 All of it applies to every repository the token can write, not only the ones the agent
-works on. A package something installs from a Git tag is a way in from a repository
+works on, and with [a token per owner](#a-token-per-owner) to every owner's. A package something installs from a Git tag is a way in from a repository
 nobody thought of as part of the work.
 
 For further protection, separate the agent that triages issues and advisories from the
@@ -334,7 +384,7 @@ practical one for an agent whose entire view of the work is the diff.
 
 ## Requirements
 
-A `GITHUB_TOKEN` secret with contents + pull-request write (and checks + commit
-statuses read, for `repo_pr_checks`), a container with
+A `GITHUB_TOKEN` secret, or one per owner, with contents + pull-request write (and
+checks + commit statuses read, for `repo_pr_checks`), a container with
 `git` on it for the local half, and a `git` implementation on the host's side for
 the three operations that authenticate.
