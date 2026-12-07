@@ -140,7 +140,7 @@ A plain `npm install` resolves `@dynamicagents/agents-core` from whatever this b
 you are testing against.
 
 ```bash
-npm run link:local   # npm pack + tarball install from ../core
+npm run link:local   # npm pack + tarball install from ../agents-core
 ```
 
 Run it after changing core, **and after any `npm install` here**, which silently

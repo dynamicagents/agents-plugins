@@ -69,7 +69,7 @@ export default {
 
   linkLocal: {
     /** Checkouts this package builds against. A missing one is an error. */
-    siblings: ["core"],
+    siblings: ["agents-core"],
 
     /**
      * Packed too when present, skipped when not.
