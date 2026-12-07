@@ -193,7 +193,7 @@ export function cloneTools(ctx: RepoContext): ToolSet {
           })
         );
         if (!result.success) {
-          logFailure("repo_clone", result);
+          logFailure("repo_clone", result, parsed.owner);
           return bounded(`clone failed: ${result.stderr || result.stdout}`);
         }
 
@@ -212,7 +212,7 @@ export function cloneTools(ctx: RepoContext): ToolSet {
         // branch at all, starting an install against a checkout nobody can name.
         const landed = result.stdout.trim() || branch;
         if (!landed) {
-          logFailure("repo_clone", result);
+          logFailure("repo_clone", result, parsed.owner);
           return bounded(
             `cloned to ${dir}, but could not read which branch it landed on`
           );

@@ -179,9 +179,15 @@ export interface RepoContext {
   allowedHosts: string[];
   bounded: (text: string) => string;
   notifyCheckout: (checkout: RepoCheckout) => Promise<void>;
+  /**
+   * Say that something failed. `owner` is the owner whose token the failed call
+   * used, which is scrubbed from what is logged; a container command, which
+   * uses none, passes none. See {@link repoContext}'s own.
+   */
   logFailure: (
     tool: string,
-    detail: { exitCode?: number; stderr?: string; stdout?: string }
+    detail: { exitCode?: number; stderr?: string; stdout?: string },
+    owner?: string
   ) => void;
   plain: (
     args: string,
@@ -211,22 +217,26 @@ export interface RepoContext {
     unreachable?: string;
   }>;
   /**
-   * One call to GitHub's hosted MCP server — every read this plugin makes.
+   * One call to GitHub's hosted MCP server, which is every read this plugin
+   * makes, with the token of the owner its arguments name.
    * See {@link file://./mcp.ts GithubMcpCall}.
    */
   mcp: GithubMcpCall;
   /**
    * One REST call, for what is left on it: opening a pull request and
    * commenting. Both are writes, and both are `coding`'s rather than
-   * claude-coordinator's.
+   * claude-coordinator's. `owner` is the owner of the repository it is about,
+   * whose token it goes out with.
    */
   github: (
     tool: string,
+    owner: string,
     path: string,
     init?: { method: string; body: unknown }
   ) => Promise<{ ok: true; data: unknown } | { ok: false; message: string }>;
   githubGraphql: (
     tool: string,
+    owner: string,
     query: string,
     variables: Record<string, unknown>
   ) => Promise<{ ok: true; data: unknown } | { ok: false; message: string }>;
@@ -301,25 +311,38 @@ export function repoContext(
   };
 
   /**
-   * The GitHub credential, or the reason there is none.
+   * The GitHub credential for `owner`'s repositories, or the reason there is
+   * none.
    *
    * `config.token` is the host's thunk, and an unresolvable secret throws at the
    * moment of use rather than at startup. Every caller here has a sentence to
    * return, so a throw becomes a value: the one place that must never throw is
    * {@link logFailure}, which runs on the path where an unreadable token is a
-   * likely reason to be there at all.
+   * likely reason to be there at all. An empty answer is a failure too, rather
+   * than a `Bearer ` with nothing after it.
+   *
+   * Lowercase, because GitHub's owners are case-insensitive and a host keys its
+   * tokens on the name: `Looping-AI` and `looping-ai` are one owner.
    */
-  const credential = (): { token: string } | { failure: string } => {
+  const credential = (
+    owner: string
+  ): { token: string } | { failure: string } => {
+    const who = owner.toLowerCase();
+    const failure = (why: string) => ({
+      failure:
+        `no GitHub credential for ${who}: ${why}. That is the host's ` +
+        `configuration rather than anything you passed: report it rather than ` +
+        `working around it.`
+    });
+    let token: unknown;
     try {
-      return { token: config.token() };
+      token = config.token(who);
     } catch (err) {
-      return {
-        failure:
-          `the GitHub credential could not be read: ${String(err)}. That is the ` +
-          `host's configuration rather than anything you passed — report it ` +
-          `rather than working around it.`
-      };
+      return failure(String(err));
     }
+    return typeof token === "string" && token !== ""
+      ? { token }
+      : failure("the host has no token for that owner");
   };
 
   /**
@@ -337,20 +360,25 @@ export function repoContext(
    * of an investigation and findable only by timestamp.
    *
    * The token is scrubbed rather than trusted. It has no route into a container
-   * command, and the one channel that could carry it is the GitHub API's error
-   * body, which {@link github} logs through this same function. So stderr *should*
-   * be clean — but "should be" is not the standard for something that writes a
+   * command, and the channels that could carry it are the GitHub API's error
+   * body, which {@link github} logs through this same function, and what the
+   * host's git says about a credentialed operation. So stderr *should* be
+   * clean, but "should be" is not the standard for something that writes a
    * credential into a log that outlives the request, and the scrub costs a
    * `split`/`join` on a path that already failed.
+   *
+   * The token scrubbed is `owner`'s, the one the failed call used. A call that
+   * used none, a container command, passes no owner and has nothing to scrub.
    */
   const logFailure = (
     tool: string,
-    detail: { exitCode?: number; stderr?: string; stdout?: string }
+    detail: { exitCode?: number; stderr?: string; stdout?: string },
+    owner?: string
   ): void => {
     // Nothing to scrub is not a problem: the log is written either way, and
     // what it carries is whatever the command produced.
-    const secret = credential();
-    const token = "token" in secret ? secret.token : "";
+    const secret = owner === undefined ? undefined : credential(owner);
+    const token = secret && "token" in secret ? secret.token : "";
     const scrub = (text: string | undefined) =>
       token && text ? text.split(token).join("«token»") : text;
     console.error(`[repo] ${tool} failed`, {
@@ -513,20 +541,26 @@ export function repoContext(
    * A failure comes back as a value rather than a throw, because each caller has
    * its own sentence to add: a POST whose answer never arrived may have been
    * received, which a GET has no reason to warn about.
+   *
+   * `owner` chooses the token, and is the owner of the repository the call is
+   * about: the caller has it in hand from {@link githubRepo}, and the path alone
+   * does not always name it.
    */
   const github = (
     tool: string,
+    owner: string,
     path: string,
     init?: { method: string; body: unknown }
-  ) => githubAt(tool, `${API_BASE}${path}`, init);
+  ) => githubAt(tool, owner, `${API_BASE}${path}`, init);
 
   /** The same call, against a URL rather than a path under {@link API_BASE}. */
   const githubAt = async (
     tool: string,
+    owner: string,
     url: string,
     init?: { method: string; body: unknown }
   ): Promise<{ ok: true; data: unknown } | { ok: false; message: string }> => {
-    const secret = credential();
+    const secret = credential(owner);
     if ("failure" in secret) {
       logFailure(tool, { stderr: secret.failure });
       return { ok: false, message: secret.failure };
@@ -545,12 +579,12 @@ export function repoContext(
         signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS)
       });
     } catch (err) {
-      logFailure(tool, { stderr: String(err) });
+      logFailure(tool, { stderr: String(err) }, owner);
       return { ok: false, message: `could not reach ${url}: ${String(err)}` };
     }
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
-      logFailure(tool, { exitCode: response.status, stderr: detail });
+      logFailure(tool, { exitCode: response.status, stderr: detail }, owner);
       return {
         ok: false,
         message: `${url} answered ${response.status}: ${detail.slice(0, 500)}`
@@ -576,10 +610,11 @@ export function repoContext(
    */
   const githubGraphql = async (
     tool: string,
+    owner: string,
     query: string,
     variables: Record<string, unknown>
   ): Promise<{ ok: true; data: unknown } | { ok: false; message: string }> => {
-    const answered = await githubAt(tool, GRAPHQL_URL, {
+    const answered = await githubAt(tool, owner, GRAPHQL_URL, {
       method: "POST",
       body: { query, variables }
     });
@@ -592,7 +627,7 @@ export function repoContext(
       const detail = body.errors
         .map((e) => e?.message ?? "unknown error")
         .join("; ");
-      logFailure(tool, { stderr: detail });
+      logFailure(tool, { stderr: detail }, owner);
       return {
         ok: false,
         message: `${GRAPHQL_URL} refused the query: ${detail.slice(0, 500)}`
@@ -706,9 +741,9 @@ export function repoContext(
     fetchOrigin,
     pushBranch,
     origin,
-    // Keyed on the config, so one plugin instance keeps one MCP connection
-    // however many times its tools are rebuilt — the reason the git queue
-    // above is keyed the same way.
+    // Keyed on the config and the owner, so one plugin instance keeps one MCP
+    // connection per owner however many times its tools are rebuilt. The git
+    // queue above is keyed on the config for the same reason.
     mcp: githubMcp(config, credential, logFailure),
     github,
     githubGraphql,

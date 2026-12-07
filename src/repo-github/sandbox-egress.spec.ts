@@ -3,8 +3,10 @@ import { egressPlan, sandboxEgress } from "../sandbox/egress.js";
 import {
   branchAllowed,
   GITHUB_TOKEN_PLACEHOLDER,
+  githubPlaceholder,
   gitTarget,
   githubSandboxEgress,
+  ownerTokenVariable,
   receivePackRefs
 } from "./sandbox-egress.js";
 
@@ -287,6 +289,222 @@ describe("githubSandboxEgress", () => {
     expect(response.status).toBe(200);
     expect(calls[0]?.url).toBe(url);
     expect(calls[0]?.headers.get("authorization")).toBeNull();
+  });
+});
+
+/**
+ * A token per owner, for a sandbox whose work spans organizations: each request
+ * gets the token of the owner it is about, and nothing else does.
+ */
+describe("a token per owner", () => {
+  const BY_OWNER = {
+    dynamicagents: "GITHUB_TOKEN_DYNAMICAGENTS",
+    "Looping-AI": "GITHUB_TOKEN_LOOPING_AI"
+  };
+  const OWNERS_ENV = {
+    GITHUB_TOKEN_DYNAMICAGENTS: "github_pat_dynamic",
+    GITHUB_TOKEN_LOOPING_AI: "github_pat_looping"
+  };
+  const OWNERS_RULE = githubSandboxEgress({
+    tokenBinding: BY_OWNER,
+    api: true,
+    defaultOwner: "looping-ai"
+  });
+  const OWNERS_PLAN = egressPlan([OWNERS_RULE], "SANDBOX/caller");
+  const sendAs = (
+    request: Request,
+    env: Record<string, unknown> = OWNERS_ENV
+  ) =>
+    sandboxEgress(request, [...OWNERS_PLAN.http, ...OWNERS_PLAN.https], env, [
+      OWNERS_RULE
+    ]);
+  const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
+  it("reads the owner from a git path, whichever placeholder git presents", async () => {
+    const { calls } = upstream();
+    for (const repo of ["Looping-AI/coding-agents", "dynamicagents/plugins"])
+      await sendAs(
+        new Request(
+          `https://github.com/${repo}/info/refs?service=git-upload-pack`,
+          { headers: { authorization: basic(GITHUB_TOKEN_PLACEHOLDER) } }
+        )
+      );
+    expect(calls.map((c) => c.headers.get("authorization"))).toEqual([
+      basic("github_pat_looping"),
+      basic("github_pat_dynamic")
+    ]);
+  });
+
+  it("reads the owner from a REST path before the placeholder's own", async () => {
+    const { calls } = upstream();
+    // `gh` sends GH_TOKEN, looping-ai's, whatever repository it is asked about.
+    const asLooping = bearer(githubPlaceholder("looping-ai"));
+    await sendAs(
+      new Request("https://api.github.com/repos/DynamicAgents/plugins/pulls", {
+        headers: asLooping
+      })
+    );
+    await sendAs(
+      new Request("https://api.github.com/orgs/dynamicagents/repos", {
+        headers: asLooping
+      })
+    );
+    await sendAs(
+      new Request(
+        "https://api.github.com/repos/looping-ai/coding-agents/pulls",
+        {
+          headers: bearer(GITHUB_TOKEN_PLACEHOLDER)
+        }
+      )
+    );
+    expect(calls.map((c) => c.headers.get("authorization"))).toEqual([
+      "Bearer github_pat_dynamic",
+      "Bearer github_pat_dynamic",
+      "Bearer github_pat_looping"
+    ]);
+  });
+
+  it("reads the owner from the placeholder where the path names none", async () => {
+    const { calls } = upstream();
+    for (const owner of ["dynamicagents", "looping-ai"])
+      await sendAs(
+        new Request("https://api.github.com/graphql", {
+          method: "POST",
+          headers: bearer(githubPlaceholder(owner)),
+          body: "{}"
+        })
+      );
+    expect(calls.map((c) => c.headers.get("authorization"))).toEqual([
+      "Bearer github_pat_dynamic",
+      "Bearer github_pat_looping"
+    ]);
+  });
+
+  it("refuses a request it cannot place, naming the owners it can", async () => {
+    const { calls, lookups } = upstream();
+    const refused = [
+      // A third owner, by its path, whatever placeholder came with it.
+      new Request("https://api.github.com/repos/octocat/hello/issues", {
+        headers: bearer(githubPlaceholder("looping-ai"))
+      }),
+      new Request(
+        "https://github.com/octocat/hello/info/refs?service=git-upload-pack",
+        { headers: { authorization: basic(GITHUB_TOKEN_PLACEHOLDER) } }
+      ),
+      // No owner in the path, and the untagged placeholder.
+      new Request("https://api.github.com/graphql", {
+        method: "POST",
+        headers: bearer(GITHUB_TOKEN_PLACEHOLDER),
+        body: "{}"
+      })
+    ];
+    for (const request of refused) {
+      const response = await sendAs(request);
+      expect(response.status, request.url).toBe(403);
+      expect(await response.text()).toMatch(/dynamicagents, looping-ai/);
+    }
+    expect(calls).toHaveLength(0);
+    expect(lookups).toHaveLength(0);
+  });
+
+  it("takes an unconfigured owner's placeholder for no placeholder at all", async () => {
+    const { calls } = upstream();
+    await sendAs(
+      new Request("https://api.github.com/graphql", {
+        method: "POST",
+        headers: bearer(githubPlaceholder("octocat")),
+        body: "{}"
+      })
+    );
+    expect(calls[0]?.headers.get("authorization")).toBeNull();
+  });
+
+  it("holds a push to the default branch with the owner's own token", async () => {
+    const { calls, lookups } = upstream();
+    const response = await sendAs(
+      new Request(
+        "https://github.com/Looping-AI/coding-agents/git-receive-pack",
+        {
+          method: "POST",
+          headers: { authorization: basic(GITHUB_TOKEN_PLACEHOLDER) },
+          body: receivePack(["refs/heads/trunk-line"])
+        }
+      )
+    );
+    expect(response.status).toBe(403);
+    expect(lookups[0]?.url).toBe(
+      "https://api.github.com/repos/looping-ai/coding-agents"
+    );
+    expect(lookups[0]?.headers.get("authorization")).toBe(
+      "Bearer github_pat_looping"
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it("names the owner whose token is missing, and offers no other's", async () => {
+    const { calls } = upstream();
+    const response = await sendAs(
+      new Request("https://api.github.com/repos/looping-ai/coding-agents", {
+        headers: bearer(githubPlaceholder("dynamicagents"))
+      }),
+      { GITHUB_TOKEN_DYNAMICAGENTS: "github_pat_dynamic" }
+    );
+    expect(response.status).toBe(401);
+    expect(await response.text()).toMatch(/looping-ai/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("gives `gh` the default owner's placeholder and each owner's, and git the untagged one", () => {
+    expect(OWNERS_RULE.env?.GH_TOKEN).toBe(githubPlaceholder("looping-ai"));
+    expect(OWNERS_RULE.env?.GH_TOKEN_LOOPING_AI).toBe(
+      githubPlaceholder("looping-ai")
+    );
+    expect(OWNERS_RULE.env?.GH_TOKEN_DYNAMICAGENTS).toBe(
+      githubPlaceholder("dynamicagents")
+    );
+    expect(OWNERS_RULE.env?.GIT_CONFIG_VALUE_0).toContain(
+      GITHUB_TOKEN_PLACEHOLDER
+    );
+    for (const value of Object.values(OWNERS_RULE.env ?? {}))
+      for (const token of Object.values(OWNERS_ENV))
+        expect(value).not.toContain(token);
+    // Without the API, `gh` is anonymous, so it is given no placeholder at all.
+    const gitOnly = githubSandboxEgress({ tokenBinding: BY_OWNER });
+    expect(Object.keys(gitOnly.env ?? {})).not.toContain("GH_TOKEN");
+    expect(
+      Object.keys(gitOnly.env ?? {}).filter((key) => key.startsWith("GH_"))
+    ).toEqual([]);
+  });
+
+  it("refuses a configuration it could only get wrong later", () => {
+    const refused: Parameters<typeof githubSandboxEgress>[0][] = [
+      { tokenBinding: "GITHUB_TOKEN", defaultOwner: "looping-ai" },
+      { tokenBinding: BY_OWNER, api: true },
+      { tokenBinding: BY_OWNER, api: true, defaultOwner: "octocat" },
+      { tokenBinding: {} },
+      { tokenBinding: { "not/an-owner": "X" } },
+      { tokenBinding: { Looping: "X", looping: "Y" } }
+    ];
+    for (const options of refused)
+      expect(
+        () => githubSandboxEgress(options),
+        JSON.stringify(options)
+      ).toThrow(/githubSandboxEgress/);
+  });
+});
+
+describe("an owner's placeholder", () => {
+  it("is a classic token's shape, the same for any spelling of one owner, and another owner's is another", () => {
+    const looping = githubPlaceholder("looping-ai");
+    expect(looping).toMatch(/^ghp_[0-9a-f]{36}$/);
+    expect(githubPlaceholder("Looping-AI")).toBe(looping);
+    expect(githubPlaceholder("dynamicagents")).not.toBe(looping);
+    expect(looping).not.toBe(GITHUB_TOKEN_PLACEHOLDER);
+  });
+
+  it("lives in a variable a shell can export", () => {
+    expect(ownerTokenVariable("looping-ai")).toBe("GH_TOKEN_LOOPING_AI");
+    expect(ownerTokenVariable("dynamicagents")).toBe("GH_TOKEN_DYNAMICAGENTS");
   });
 });
 

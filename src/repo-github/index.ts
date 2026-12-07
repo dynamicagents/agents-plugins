@@ -41,7 +41,9 @@ export { GITHUB_MCP_URL, GITHUB_MCP_TOOLS } from "./mcp.js";
  */
 export {
   GITHUB_TOKEN_PLACEHOLDER,
+  githubPlaceholder,
   githubSandboxEgress,
+  ownerTokenVariable,
   type GitHubSandboxEgressOptions,
   type GitPushPolicy
 } from "./sandbox-egress.js";
@@ -221,10 +223,27 @@ export interface RepoConfig {
   /** Runs the three credentialed operations, on the host's side of the boundary. */
   git: RepoGit;
   /**
-   * A GitHub token with contents+pull-request write. A thunk so a rotated secret
-   * is picked up without rebuilding the plugin list.
+   * The GitHub token for the repositories `owner` holds, with contents and
+   * pull-request write. Called at the moment of use, with the owner of the
+   * repository the call is about, lowercase.
+   *
+   * By owner because a fine-grained token reaches one resource owner only, so a
+   * deployment whose work spans organizations holds one token for each. A
+   * `() => string` is one token for every owner, and is still a valid answer.
+   * A thunk at all so a rotated secret is picked up without rebuilding the
+   * plugin list.
+   *
+   * A throw or an empty answer fails that call with a sentence naming the owner.
+   * Nothing here tries another owner's token instead: one organization's token
+   * offered for another's repository is refused at best, and at worst reads a
+   * repository under the wrong account.
    */
-  token: () => string;
+  token: (owner: string) => string;
+  /**
+   * The secrets {@link token} reads, which core checks are set before the agent
+   * starts. Defaults to `["GITHUB_TOKEN"]`, a deployment with one token.
+   */
+  tokenSecrets?: readonly string[];
   /** Where clones land. Defaults to `/workspace`. */
   workdir?: string;
   /** Committer identity. Defaults to a generic agent identity. */
@@ -511,6 +530,6 @@ export function repo(config: RepoConfig): AgentPlugin {
 
     context: [{ provider: { get: async () => context } }],
 
-    requires: { secrets: ["GITHUB_TOKEN"] }
+    requires: { secrets: config.tokenSecrets ?? ["GITHUB_TOKEN"] }
   });
 }

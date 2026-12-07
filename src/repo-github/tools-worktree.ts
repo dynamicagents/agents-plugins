@@ -1,9 +1,17 @@
 import { tool } from "ai";
 import type { ToolSet } from "ai";
 import { z } from "zod";
-import { PROTECTED_BRANCHES, UNSAFE_BRANCH } from "./url.js";
+import { parseRepo, PROTECTED_BRANCHES, UNSAFE_BRANCH } from "./url.js";
 import { resolveDefaultBranch } from "./checkout.js";
 import type { RepoContext } from "./context.js";
+
+/**
+ * The owner a checkout's origin names: whose token a fetch or a push from it
+ * went out with, and so the one a failure log scrubs.
+ */
+function ownerOf(remote: { host: string; url: string }): string | undefined {
+  return parseRepo(remote.url, [remote.host])?.owner;
+}
 
 /** Reading the working tree, committing it, and publishing the branch. */
 export function worktreeTools(ctx: RepoContext): ToolSet {
@@ -189,7 +197,7 @@ export function worktreeTools(ctx: RepoContext): ToolSet {
           return `${dir} has no origin on an allowed host — clone it with repo_clone first`;
         const fetched = await fetchOrigin(dir, remote.url);
         if (!fetched.success) {
-          logFailure("repo_fetch", fetched);
+          logFailure("repo_fetch", fetched, ownerOf(remote));
           return bounded(`fetch failed: ${fetched.stderr || fetched.stdout}`);
         }
         return `fetched ${remote.url} into ${dir}; its branches are under origin/ — review one with repo_diff and ref "origin/<branch>"`;
@@ -332,7 +340,7 @@ export function worktreeTools(ctx: RepoContext): ToolSet {
 
         const result = await pushBranch(dir, remote.url, branch);
         if (!result.success) {
-          logFailure("repo_push", result);
+          logFailure("repo_push", result, ownerOf(remote));
           return bounded(`push failed: ${result.stderr || result.stdout}`);
         }
         const pushed =

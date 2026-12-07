@@ -301,6 +301,7 @@ export function reviewActions(ctx: RepoContext): Record<string, Action> {
         // review.
         const belongs = await githubGraphql(
           "repo_pr_thread_reply",
+          owner,
           THREAD_OWNER_QUERY,
           { id: threadId }
         );
@@ -331,6 +332,7 @@ export function reviewActions(ctx: RepoContext): Record<string, Action> {
             );
           const only = await githubGraphql(
             "repo_pr_thread_reply",
+            owner,
             THREAD_RESOLVE_MUTATION,
             { id: threadId }
           );
@@ -343,6 +345,7 @@ export function reviewActions(ctx: RepoContext): Record<string, Action> {
 
         const replied = await githubGraphql(
           "repo_pr_thread_reply",
+          owner,
           THREAD_REPLY_MUTATION,
           { id: threadId, body }
         );
@@ -371,6 +374,7 @@ export function reviewActions(ctx: RepoContext): Record<string, Action> {
         // both and tells the model to do the wrong one.
         const resolved = await githubGraphql(
           "repo_pr_thread_reply",
+          owner,
           THREAD_RESOLVE_MUTATION,
           { id: threadId }
         );

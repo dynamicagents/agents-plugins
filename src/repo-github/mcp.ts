@@ -22,6 +22,10 @@
  * `GITHUB_HOSTS`, so nothing inside a session's container can offer the
  * placeholder to it and be given the real one.
  *
+ * It is the token of the owner the call's arguments name, and each owner keeps
+ * a connection of its own: an MCP session opened under one organization's token
+ * is never reused under another's.
+ *
  * Two caps ride on every request, and they are policy rather than tuning:
  *
  * 1. {@link GITHUB_MCP_TOOLS} goes out as `X-MCP-Tools`, an **enable** list.
@@ -75,20 +79,46 @@ export const GITHUB_MCP_TOOLS = ["pull_request_read", "issue_read"] as const;
  * `tool` is this plugin's own tool — `repo_pr_view` — and is what the failure
  * log names, because that is the name an operator reading the log has in front
  * of them. `name` is the MCP tool, which must be one of
- * {@link GITHUB_MCP_TOOLS}.
+ * {@link GITHUB_MCP_TOOLS}. `args.owner` is required: every tool on the list
+ * takes it, and it is what chooses the token.
  */
 export type GithubMcpCall = (
   tool: string,
   name: string,
-  args: Record<string, unknown>
+  args: { owner: string } & Record<string, unknown>
 ) => Promise<McpAnswer>;
+
+/**
+ * What a connection is kept against: one object per plugin instance per owner.
+ *
+ * Core keeps a connection per `keyedOn` object, and a connection sends as one
+ * credential at a time. Two owners on one key would take turns on one
+ * connection, each call re-reading its own token, so they are kept apart. A
+ * `WeakMap` on the config, like the git queue in `./context.ts`, so a
+ * discarded agent takes its keys with it.
+ */
+const connections = new WeakMap<RepoConfig, Map<string, object>>();
+
+function connectionKey(config: RepoConfig, owner: string): object {
+  let byOwner = connections.get(config);
+  if (!byOwner) {
+    byOwner = new Map();
+    connections.set(config, byOwner);
+  }
+  let key = byOwner.get(owner);
+  if (!key) {
+    key = {};
+    byOwner.set(owner, key);
+  }
+  return key;
+}
 
 /**
  * The caller for one plugin instance.
  *
- * `config` is the key a connection is kept against, the way the git queue
- * beside it is keyed: the tools are rebuilt every turn, so anything held in
- * that closure would renegotiate on each one.
+ * Built every turn, since the tools are; what outlives the turn is the
+ * connection, kept against {@link connectionKey}, so anything held in this
+ * closure would renegotiate on each one.
  *
  * No turn signal is threaded through. Core's client takes one, and a caller
  * that has one should pass it; these tools do not hold the turn's signal today,
@@ -96,33 +126,47 @@ export type GithubMcpCall = (
  */
 export function githubMcp(
   config: RepoConfig,
-  credential: () => { token: string } | { failure: string },
-  logFailure: (tool: string, detail: { stderr?: string }) => void
+  credential: (owner: string) => { token: string } | { failure: string },
+  logFailure: (
+    tool: string,
+    detail: { stderr?: string },
+    owner?: string
+  ) => void
 ): GithubMcpCall {
-  const call = mcpClient({
-    url: GITHUB_MCP_URL,
-    keyedOn: config,
-    // Thrown rather than returned, because core keeps an `Error`'s own message
-    // verbatim: the sentence a host's unreadable secret deserves is written
-    // once, in `repoContext`, and reaches the model unframed.
-    token: () => {
-      const secret = credential();
-      if ("failure" in secret) throw new Error(secret.failure);
-      return secret.token;
-    },
-    headers: () => ({
-      "x-mcp-tools": GITHUB_MCP_TOOLS.join(","),
-      "user-agent": "da-coder"
-    }),
-    clientInfo: { name: "dynamicagents-repo-github", version: "1" }
-  });
+  const clients = new Map<string, ReturnType<typeof mcpClient>>();
+  const clientFor = (owner: string) => {
+    let call = clients.get(owner);
+    if (!call) {
+      call = mcpClient({
+        url: GITHUB_MCP_URL,
+        keyedOn: connectionKey(config, owner),
+        // Thrown rather than returned, because core keeps an `Error`'s own
+        // message verbatim: the sentence a host's unreadable secret deserves is
+        // written once, in `repoContext`, and reaches the model unframed.
+        token: () => {
+          const secret = credential(owner);
+          if ("failure" in secret) throw new Error(secret.failure);
+          return secret.token;
+        },
+        headers: () => ({
+          "x-mcp-tools": GITHUB_MCP_TOOLS.join(","),
+          "user-agent": "da-coder"
+        }),
+        clientInfo: { name: "dynamicagents-repo-github", version: "1" }
+      });
+      clients.set(owner, call);
+    }
+    return call;
+  };
 
   return async (tool, name, args) => {
-    const answered = await call(name, args);
+    // Lowercase, as `credential` reads it: one owner, however its URL spells it.
+    const owner = args.owner.toLowerCase();
+    const answered = await clientFor(owner)(name, args);
     // Said out loud as well as returned. A failure that only reaches the model
     // leaves nothing behind for an operator, and an unreadable credential is a
     // likely reason to be on this path at all.
-    if (!answered.ok) logFailure(tool, { stderr: answered.message });
+    if (!answered.ok) logFailure(tool, { stderr: answered.message }, owner);
     return answered;
   };
 }

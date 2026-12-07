@@ -21,6 +21,21 @@ export function sandboxName(callerKey: string, repo?: string): string {
   return repo ? `${callerKey}|${repo}` : `${callerKey}|<unassigned>`;
 }
 
+/**
+ * The `repo` a {@link sandboxName} was given: `owner/repo` or a sentinel, and
+ * `undefined` for a caller-level sandbox or a name this did not make. For a
+ * sandbox that answers something per repository from its own name, the one
+ * thing it knows about itself before its storage is read.
+ *
+ * After the last pipe, because a caller key may hold one and a repository or a
+ * sentinel never does.
+ */
+export function sandboxRepoOf(name: string): string | undefined {
+  const at = name.lastIndexOf("|");
+  const repo = at === -1 ? "" : name.slice(at + 1);
+  return repo === "" || repo === "<unassigned>" ? undefined : repo;
+}
+
 /** The key a parent's `prepare` puts a sub-agent's sandbox name under, in its `runtime()`. */
 export const SANDBOX_RUNTIME_KEY = "sandboxName";
 

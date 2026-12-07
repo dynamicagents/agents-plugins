@@ -75,7 +75,7 @@ plugin to the tools an install names.
 | [`/browser`](src/browser/)         | Drive a persistent browser by writing code, over Browser Run                                              | `BROWSER` (paid plan), `LOADER`                    |
 | [`/claude-code`](src/claude-code/) | Sub-agents whose model is a Claude Code session in a sandbox                                              | one or more `claude setup-token` credentials       |
 | [`/computer`](src/computer/)       | An agent's tools over a sandbox — `exec`, `grep`, `edit` — and the workspace Think's file tools use       | a `/sandbox` object                                |
-| [`/repo-github`](src/repo-github/) | Clone, commit, push a branch, open a pull request on GitHub — over any container                          | `GITHUB_TOKEN`                                     |
+| [`/repo-github`](src/repo-github/) | Clone, commit, push a branch, open a pull request on GitHub — over any container                          | `GITHUB_TOKEN`, or one per owner                   |
 | [`/sandbox`](src/sandbox/)         | A container whose disk is the checkout, driven from a Durable Object through `agents`' `ContainerHarness` | `@cloudflare/sandbox`, an image running its daemon |
 | [`/scratch`](src/scratch/)         | A throwaway git repository with no remote, for work that needs a container but no checkout                | —                                                  |
 | [`/worktrees`](src/worktrees/)     | A checkout of its own for each writing sub-agent, kept on its branch for the parent to read and push      | a `/sandbox` object, the parent's SQLite           |

@@ -63,6 +63,7 @@ export function prTools(ctx: RepoContext): ToolSet {
         });
         const existing = await github(
           "repo_open_pr",
+          decodeURIComponent(owner),
           `/repos/${owner}/${repo}/pulls?${filter}`
         );
         const open =
@@ -74,6 +75,7 @@ export function prTools(ctx: RepoContext): ToolSet {
 
         const opened = await github(
           "repo_open_pr",
+          decodeURIComponent(owner),
           `/repos/${owner}/${repo}/pulls`,
           { method: "POST", body: { title, head, base, body } }
         );
@@ -336,6 +338,7 @@ export function prActions(ctx: RepoContext): Record<string, Action> {
 
         const posted = await github(
           "repo_pr_comment",
+          decodeURIComponent(owner),
           `/repos/${owner}/${repo}/issues/${number}/comments`,
           { method: "POST", body: { body } }
         );
