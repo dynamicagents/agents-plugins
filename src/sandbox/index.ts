@@ -39,6 +39,7 @@ export {
 export {
   sandboxName,
   sandboxNameFromRuntime,
+  sandboxRepoOf,
   SANDBOX_RUNTIME_KEY
 } from "./name.js";
 export {
