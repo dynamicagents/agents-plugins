@@ -1,11 +1,14 @@
-# `@dynamicagents/plugins/computer`
+# `@dynamicagents/agents-plugins/computer`
 
 An agent's tools over a container. The container itself — the Durable Object,
 its git and its install — is [`/sandbox`](../sandbox/), whose checkout is the
 container's own disk.
 
 ```ts
-import { computer, computerWorkspace } from "@dynamicagents/plugins/computer";
+import {
+  computer,
+  computerWorkspace
+} from "@dynamicagents/agents-plugins/computer";
 
 class Coder extends StepAgent<Env> {
   override workspace = computerWorkspace(

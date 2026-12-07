@@ -1,5 +1,5 @@
 /**
- * `@dynamicagents/plugins/sandbox/daemon` — the entrypoint of a sandbox image.
+ * `@dynamicagents/agents-plugins/sandbox/daemon` — the entrypoint of a sandbox image.
  *
  * Node, not a Worker: this is what the container runs. A consumer bundles it
  * with its own CLI options from its own `node_modules`, so the daemon and the

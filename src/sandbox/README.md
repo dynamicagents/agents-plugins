@@ -1,4 +1,4 @@
-# `@dynamicagents/plugins/sandbox`
+# `@dynamicagents/agents-plugins/sandbox`
 
 A container whose own disk is the checkout, driven from a Durable Object through `agents`'
 `ContainerHarness`.
@@ -35,7 +35,7 @@ import {
   DEFAULT_INSTALL_PLAN,
   SandboxObjectBase,
   type SandboxObjectConfig
-} from "@dynamicagents/plugins/sandbox";
+} from "@dynamicagents/agents-plugins/sandbox";
 import { CODING_EGRESS } from "./egress";
 
 export class CodingSandbox extends SandboxObjectBase<Env> {
@@ -124,12 +124,12 @@ not on its path. A handler that keeps state in the sandbox — a credential pool
 
 ## The image
 
-The daemon is `@dynamicagents/plugins/sandbox/daemon`, which is Node-only. A consumer bundles it
+The daemon is `@dynamicagents/agents-plugins/sandbox/daemon`, which is Node-only. A consumer bundles it
 with its own CLI options from its own `node_modules`, so the daemon and the object speak one `agents`
 version:
 
 ```ts
-import { serveSandboxDaemon } from "@dynamicagents/plugins/sandbox/daemon";
+import { serveSandboxDaemon } from "@dynamicagents/agents-plugins/sandbox/daemon";
 
 await serveSandboxDaemon({
   cli: { id: "da-claude", stateDirs: [".claude/projects"], command, parser }

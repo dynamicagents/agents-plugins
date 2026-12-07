@@ -1,5 +1,5 @@
 import type { ActionContext } from "@cloudflare/think";
-import { truncateOutput } from "@dynamicagents/core";
+import { truncateOutput } from "@dynamicagents/agents-core";
 import { githubMcp, type GithubMcpCall } from "./mcp.js";
 import {
   DEFAULT_ALLOWED_HOSTS,

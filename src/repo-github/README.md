@@ -1,4 +1,4 @@
-# `@dynamicagents/plugins/repo-github`
+# `@dynamicagents/agents-plugins/repo-github`
 
 Clone, commit, push a work branch, open a pull request — on GitHub.
 
@@ -9,8 +9,11 @@ and result types are still `Repo*`. An agent installs one forge plugin, so
 nothing the model reads has to change when the provider does.
 
 ```ts
-import { repo, sandboxRepoGit } from "@dynamicagents/plugins/repo-github";
-import { sandboxExec } from "@dynamicagents/plugins/sandbox";
+import {
+  repo,
+  sandboxRepoGit
+} from "@dynamicagents/agents-plugins/repo-github";
+import { sandboxExec } from "@dynamicagents/agents-plugins/sandbox";
 
 repo({
   // Runs in the container, as the agent. Never given a credential.
@@ -45,7 +48,7 @@ credential somewhere nobody asked about.
 here — an issue, a pull request, its reviews, its review threads, its checks — is a
 `tools/call` to `https://api.githubcopilot.com/mcp/readonly`, made from the Worker
 with the deployment's token as `Authorization: Bearer`. The transport is
-`@dynamicagents/core/mcp`'s, over the official `@modelcontextprotocol/client`;
+`@dynamicagents/agents-core/mcp`'s, over the official `@modelcontextprotocol/client`;
 `./mcp.ts` holds the endpoint and the `X-MCP-Tools` allowlist, which is two
 read tools and is deliberately not something a host can widen.
 

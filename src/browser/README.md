@@ -1,9 +1,9 @@
-# `@dynamicagents/plugins/browser`
+# `@dynamicagents/agents-plugins/browser`
 
 Drive a real browser, via Cloudflare Browser Run.
 
 ```ts
-import { browser } from "@dynamicagents/plugins/browser";
+import { browser } from "@dynamicagents/agents-plugins/browser";
 
 browser({ binding: env.BROWSER, loader: env.LOADER });
 ```

@@ -1,10 +1,10 @@
 import { tool } from "ai";
 import { z } from "zod";
-import { definePlugin, truncateOutput } from "@dynamicagents/core";
-import type { AgentPlugin } from "@dynamicagents/core";
+import { definePlugin, truncateOutput } from "@dynamicagents/agents-core";
+import type { AgentPlugin } from "@dynamicagents/agents-core";
 
 /**
- * `@dynamicagents/plugins/scratch` — a place to work that is not a repository.
+ * `@dynamicagents/agents-plugins/scratch` — a place to work that is not a repository.
  *
  * ## The gap this closes
  *

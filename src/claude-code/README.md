@@ -1,4 +1,4 @@
-# `@dynamicagents/plugins/claude-code`
+# `@dynamicagents/agents-plugins/claude-code`
 
 Sub-agents whose model is the **Claude Code CLI**, running in a
 [`/sandbox`](../sandbox/) container whose disk is the checkout.
@@ -136,8 +136,8 @@ A sandbox class that holds the pool and answers the egress's lease:
 import {
   credentialHost,
   type CredentialLease
-} from "@dynamicagents/plugins/claude-code";
-import { SandboxObjectBase } from "@dynamicagents/plugins/sandbox";
+} from "@dynamicagents/agents-plugins/claude-code";
+import { SandboxObjectBase } from "@dynamicagents/agents-plugins/sandbox";
 
 export class CoderSandbox
   extends SandboxObjectBase<Env>
@@ -165,7 +165,7 @@ export class CoderSandbox
 
 An egress entrypoint serving those rules — `sandboxEgress` in
 [`/sandbox`](../sandbox/) — and an image whose daemon runs this package's CLI, from
-`@dynamicagents/plugins/claude-code/daemon`, with the CLI installed at
+`@dynamicagents/agents-plugins/claude-code/daemon`, with the CLI installed at
 `VERIFIED_CLAUDE_CODE_VERSION`:
 
 ```ts

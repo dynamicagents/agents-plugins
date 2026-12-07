@@ -8,7 +8,7 @@
  * model never sees an MCP tool; see `./index.ts` for why the tools are wrapped
  * rather than surfaced.
  *
- * The transport itself is not here and not ours. `@dynamicagents/core/mcp`
+ * The transport itself is not here and not ours. `@dynamicagents/agents-core/mcp`
  * holds it, over the official `@modelcontextprotocol/client`, and its module
  * comment is where the protocol decisions live — why no `authProvider` is
  * configured, which headers a caller may not set, how a connection is kept per
@@ -38,7 +38,7 @@
  * GitHub Enterprise Server is not supported, which is why the URL is a constant
  * rather than something a host configures.
  */
-import { mcpClient, type McpAnswer } from "@dynamicagents/core/mcp";
+import { mcpClient, type McpAnswer } from "@dynamicagents/agents-core/mcp";
 import type { RepoConfig } from "./index.js";
 
 /**

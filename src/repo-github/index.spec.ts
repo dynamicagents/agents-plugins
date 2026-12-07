@@ -224,7 +224,7 @@ type McpCalled = {
  * failure a reader must not render as "nothing there".
  *
  * Only the encodings and recoveries this plugin's own tests need. The protocol
- * is `@dynamicagents/core/mcp`'s, and the server it is held to is stubbed
+ * is `@dynamicagents/agents-core/mcp`'s, and the server it is held to is stubbed
  * there.
  */
 function mcpStub(answers: Record<string, McpReply>) {
@@ -1098,7 +1098,7 @@ describe("talking to GitHub", () => {
  * allowlist the model cannot widen and a path that refuses writes — and that a
  * refusal is rendered as one.
  *
- * The protocol itself is not asserted here. `@dynamicagents/core/mcp` owns the
+ * The protocol itself is not asserted here. `@dynamicagents/agents-core/mcp` owns the
  * handshake, the session, either encoding and the recovery, and its specs are
  * where those live; duplicating them against a stub here would only pin the
  * same behaviour twice and let the copies disagree.

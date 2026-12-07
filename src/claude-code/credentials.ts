@@ -1,5 +1,5 @@
 /**
- * `@dynamicagents/plugins/claude-code` — the credential pool, and how exhaustion is
+ * `@dynamicagents/agents-plugins/claude-code` — the credential pool, and how exhaustion is
  * detected.
  *
  * ## Why a pool rather than a budget
@@ -38,7 +38,7 @@
  * specified without a container: a pool with a fake store is two object
  * literals.
  */
-import { sha256Hex } from "@dynamicagents/core";
+import { sha256Hex } from "@dynamicagents/agents-core";
 
 /**
  * One entry's state, as the host persists it.

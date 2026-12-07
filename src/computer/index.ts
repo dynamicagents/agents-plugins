@@ -1,6 +1,6 @@
 import type { ToolSet } from "ai";
-import { definePlugin, PluginSetupError } from "@dynamicagents/core";
-import type { AgentPlugin } from "@dynamicagents/core";
+import { definePlugin, PluginSetupError } from "@dynamicagents/agents-core";
+import type { AgentPlugin } from "@dynamicagents/agents-core";
 import type { SandboxAdvisory } from "../sandbox/advisory.js";
 import type { ComputerClient } from "./client.js";
 import { workspaceRoute } from "./proxy.js";
@@ -10,13 +10,13 @@ import { fileTools } from "./tools-file.js";
 import { grepTools } from "./tools-grep.js";
 
 /**
- * `@dynamicagents/plugins/computer` — an agent's tools over a `/sandbox`
+ * `@dynamicagents/agents-plugins/computer` — an agent's tools over a `/sandbox`
  * container: `exec`, `grep` and `edit`, and `computerWorkspace`, the agent's own
  * `this.workspace`, which Think's `read`, `write`, `delete`, `find` and `list`
  * go through.
  *
  * The container itself — the Durable Object, its git, its install — is
- * `@dynamicagents/plugins/sandbox`. This plugin reaches it over RPC, never
+ * `@dynamicagents/agents-plugins/sandbox`. This plugin reaches it over RPC, never
  * through its object, so an agent that holds the tools carries no container
  * backend.
  *
@@ -116,7 +116,7 @@ export interface ComputerToolsConfig {
    *
    * Do not hand the agent the credential; hand it the *action*. Keep the secret
    * on the Worker and expose one tool that makes the call it is for.
-   * `@dynamicagents/plugins/repo-github` is the worked example: it holds a GitHub token, calls
+   * `@dynamicagents/agents-plugins/repo-github` is the worked example: it holds a GitHub token, calls
    * the API from the Worker, and its container's git holds a placeholder the
    * egress swaps. **No command in its container is ever given that token.**
    */

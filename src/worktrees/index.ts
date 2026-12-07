@@ -1,5 +1,5 @@
 /**
- * `@dynamicagents/plugins/worktrees`: a checkout of its own for each writing
+ * `@dynamicagents/agents-plugins/worktrees`: a checkout of its own for each writing
  * session, kept on its branch afterwards for the parent to read and push.
  *
  * A mechanism a host wires, not a plugin it installs: the host owns the

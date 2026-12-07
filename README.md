@@ -1,4 +1,4 @@
-# @dynamicagents/plugins
+# @dynamicagents/agents-plugins
 
 **Optional, composable capabilities for a Dynamic Agent.**
 
@@ -6,28 +6,34 @@ One subpath per plugin, one factory per subpath, config passed at instantiation.
 grows only with what you import.
 
 ```bash
-npm install @dynamicagents/plugins
+npm install @dynamicagents/agents-plugins
 ```
 
-> Part of a three-package split:
-> [`@dynamicagents/core`](https://github.com/dynamicagents/core) (the mandatory foundation) ·
-> **`@dynamicagents/plugins`** (this) ·
-> [`starter`](https://github.com/dynamicagents/starter) (a working agent that composes them).
+> The agent side of Dynamic Agents:
+> [`@dynamicagents/agents-core`](https://github.com/dynamicagents/agents-core) (the mandatory foundation) ·
+> **`@dynamicagents/agents-plugins`** (this) ·
+> [`create-dynamicagents`](https://github.com/dynamicagents/create-dynamicagents) (scaffolds an agent that composes them: `npm create dynamicagents`).
+>
+> Coming from `@dynamicagents/plugins`: the subpaths are the same, so replace the dependency and
+> every import specifier, and take `@dynamicagents/agents-core` at the range [`package.json`](package.json) peers on.
 
 ---
 
 ## The one file you edit
 
 An agent installs plugins by listing them in `getPlugins()`, on a `StepAgent` from
-`@dynamicagents/core/agent` or a `SubAgent` from `@dynamicagents/core/subagent`:
+`@dynamicagents/agents-core/agent` or a `SubAgent` from `@dynamicagents/agents-core/subagent`:
 
 ```ts
 // src/agents/coder/agent.ts
-import { StepAgent } from "@dynamicagents/core/agent";
-import { browser } from "@dynamicagents/plugins/browser";
-import { computer, computerWorkspace } from "@dynamicagents/plugins/computer";
+import { StepAgent } from "@dynamicagents/agents-core/agent";
+import { browser } from "@dynamicagents/agents-plugins/browser";
+import {
+  computer,
+  computerWorkspace
+} from "@dynamicagents/agents-plugins/computer";
 // `sandboxConfig` names the `/sandbox` object this agent works in.
-import { repo } from "@dynamicagents/plugins/repo-github";
+import { repo } from "@dynamicagents/agents-plugins/repo-github";
 
 export class Coder extends StepAgent<Env> {
   // The tools run commands in a container, so the agent's own workspace —
@@ -47,7 +53,7 @@ export class Coder extends StepAgent<Env> {
 ```
 
 Delete a line and that module leaves your bundle entirely. Nothing in core imports a plugin,
-and there is **no root barrel** — `@dynamicagents/plugins` on its own does not resolve — so the
+and there is **no root barrel** — `@dynamicagents/agents-plugins` on its own does not resolve — so the
 guarantee is structural rather than a tree-shaker's opinion. `npm run verify:exports` asserts
 it on the built graph before every publish.
 
@@ -57,7 +63,7 @@ every tool name offered once — so a wiring fault fails the start with a senten
 plugin, not the first turn.
 
 A plugin's tools are the same wherever it is installed, so what a sub-agent must not have is
-left out of its own `getPlugins()`, and `restrictTools` from `@dynamicagents/core` narrows a
+left out of its own `getPlugins()`, and `restrictTools` from `@dynamicagents/agents-core` narrows a
 plugin to the tools an install names.
 
 ---
@@ -82,7 +88,7 @@ snippet — a plugin cannot add its own binding, which is why it declares what i
 ## Writing one
 
 ```ts
-import { definePlugin, type AgentPlugin } from "@dynamicagents/core";
+import { definePlugin, type AgentPlugin } from "@dynamicagents/agents-core";
 import { tool } from "ai";
 
 export function scraper(config: { apiKey: () => string }): AgentPlugin {
@@ -120,7 +126,7 @@ and the agent binds it to a `SubAgent` class — see [`/claude-code`](src/claude
 ## Testing
 
 Specs run inside real workerd via `@cloudflare/vitest-plugin`, with the harness from
-`@dynamicagents/core/testing`.
+`@dynamicagents/agents-core/testing`.
 
 ```bash
 npm test          # the whole suite, no credentials and no network
@@ -129,7 +135,7 @@ npm run check     # prettier + eslint + tsc + build, then verify:exports over it
 
 ### Working against an unpublished core
 
-A plain `npm install` resolves `@dynamicagents/core` from whatever this branch's
+A plain `npm install` resolves `@dynamicagents/agents-core` from whatever this branch's
 `package.json` declares — `AGENTS.md` says which — and does it right over a local build
 you are testing against.
 

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { runInDurableObject } from "cloudflare:test";
 import { ROOT_SESSION } from "agents/harness/container";
-import { sha256Hex } from "@dynamicagents/core";
-import type { LifecycleJob } from "@dynamicagents/core/alarm";
+import { sha256Hex } from "@dynamicagents/agents-core";
+import type { LifecycleJob } from "@dynamicagents/agents-core/alarm";
 import { CONTROL_SESSION, EGRESS_READY } from "./constants.js";
 import {
   DEFAULT_INSTALL_PLAN,

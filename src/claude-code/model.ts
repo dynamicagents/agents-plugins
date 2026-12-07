@@ -1,4 +1,4 @@
-import type { ArtifactEntryDetail } from "@dynamicagents/core/artifacts";
+import type { ArtifactEntryDetail } from "@dynamicagents/agents-core/artifacts";
 import { isPlatformTransientError } from "agents";
 import type { ContainerOperationResult } from "agents/harness/container";
 import { SANDBOX_CONTRACT } from "../sandbox/constants.js";

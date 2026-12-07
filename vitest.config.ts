@@ -1,7 +1,10 @@
 import { defineConfig } from "vitest/config";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import path from "node:path";
-import { createVcr, recordFromEnv } from "@dynamicagents/core/testing/node";
+import {
+  createVcr,
+  recordFromEnv
+} from "@dynamicagents/agents-core/testing/node";
 
 /**
  * Specs run **inside workerd**, not Node.
@@ -41,7 +44,7 @@ export default defineConfig({
     /**
      * Force one copy of every shared peer.
      *
-     * `@dynamicagents/core` is installed as `file:../core` for the inner loop,
+     * `@dynamicagents/agents-core` is installed as `file:../core` for the inner loop,
      * which npm satisfies with a symlink — and Vite resolves through
      * realpath, so core's imports land in *its* `node_modules` while this
      * package's land in ours. Two copies of `agents` in one Worker breaks
@@ -74,7 +77,7 @@ export default defineConfig({
   test: {
     // Node realm. Flushes cassettes and stops the recorder after the run;
     // without it a `RECORD=1` run hangs on open sockets.
-    globalSetup: ["@dynamicagents/core/testing/vcr-global-setup"],
+    globalSetup: ["@dynamicagents/agents-core/testing/vcr-global-setup"],
     include: ["src/**/*.spec.ts", "test/**/*.spec.ts"]
   }
 });

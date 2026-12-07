@@ -409,7 +409,7 @@ export function subtaskWorkspaces(config: {
    * Start a fresh worktree from the parent's last checkpoint — its checkout
    * and the dependencies installed into it, at the same path — and say whether
    * it took it. Only before the worktree's container has started, which reads
-   * it: see `seedFrom` in `@dynamicagents/plugins/sandbox`. Never refuses a
+   * it: see `seedFrom` in `@dynamicagents/agents-plugins/sandbox`. Never refuses a
    * session: a worktree without it clones and installs.
    */
   const seeded = async (parent: string, worktree: string): Promise<boolean> => {

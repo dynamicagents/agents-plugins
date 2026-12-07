@@ -1,5 +1,5 @@
-import { definePlugin } from "@dynamicagents/core";
-import type { AgentPlugin } from "@dynamicagents/core";
+import { definePlugin } from "@dynamicagents/agents-core";
+import type { AgentPlugin } from "@dynamicagents/agents-core";
 import { repoContext } from "./context.js";
 import { checkTools } from "./tools-checks.js";
 import { cloneTools } from "./tools-clone.js";
@@ -30,7 +30,7 @@ export { isBranchName } from "./url.js";
  * token is able to reach, and so a spec can assert the list has not grown.
  *
  * Named for the provider rather than for the protocol: the protocol's own
- * surface is `@dynamicagents/core/mcp`'s, and a bare `MCP_TOOLS` here would not
+ * surface is `@dynamicagents/agents-core/mcp`'s, and a bare `MCP_TOOLS` here would not
  * say whose policy it is.
  */
 export { GITHUB_MCP_URL, GITHUB_MCP_TOOLS } from "./mcp.js";
@@ -48,11 +48,11 @@ export {
 export { sandboxRepoGit, type SandboxGitHost } from "./sandbox-git.js";
 
 /**
- * `@dynamicagents/plugins/repo-github` — clone, commit, push, open a pull
+ * `@dynamicagents/agents-plugins/repo-github` — clone, commit, push, open a pull
  * request, on GitHub.
  *
  * Layered over a container rather than owning one: it needs a shell with `git`
- * on it, and `@dynamicagents/plugins/sandbox` provides exactly that through
+ * on it, and `@dynamicagents/agents-plugins/sandbox` provides exactly that through
  * `sandboxExec`. Passing `exec` in rather than importing that plugin keeps the
  * two independent — a host with its own container can use this against that
  * instead, and the tests here need no container at all.

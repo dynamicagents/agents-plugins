@@ -35,7 +35,7 @@ export interface WorkspaceRoute {
  * The key the route is carried under. `Symbol.for`, so a second copy of this
  * module in one bundle still recognises the first's workspaces.
  */
-const ROUTE = Symbol.for("@dynamicagents/plugins/computer:workspace");
+const ROUTE = Symbol.for("@dynamicagents/agents-plugins/computer:workspace");
 
 /**
  * The filesystem Think reads and writes through. It is Computer's own

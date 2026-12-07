@@ -1,5 +1,5 @@
 /**
- * `@dynamicagents/plugins/claude-code/daemon` — Claude Code as a sandbox
+ * `@dynamicagents/agents-plugins/claude-code/daemon` — Claude Code as a sandbox
  * daemon's CLI. Node-only, like the daemon it plugs into.
  *
  * The launch is this package's: permission mode, effort, model, a named JSON
