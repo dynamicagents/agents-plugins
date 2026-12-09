@@ -77,8 +77,8 @@ break the build names included; the line is the `releases` skill's, installed in
 workspace. Here that makes a minor of a core peer range moved onto a new core minor, a
 tool's name or input the model already calls (a deployment's prompts name tools, and
 nothing compiles a prompt), and a secret, binding or env var a plugin reads. A core patch
-that breaks an `@internal` export used here is answered in the same sitting by a plugins
-patch raising its core floor to that patch.
+that renames or removes an `@internal` export used here is answered in the same sitting by
+a plugins patch raising its core floor to that patch.
 
 **The core references say different things, and both are load-bearing.** The
 `peerDependency` stays a semver range, because that is the only one a published
