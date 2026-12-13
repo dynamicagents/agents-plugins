@@ -41,9 +41,10 @@ export class FakeContainer {
   #daemon: ContainerDaemon | undefined;
   #token = "";
   #sockets = new Set<WebSocket>();
-  readonly #adapter: ContainerAdapter;
+  /** A function, for an adapter that holds a container's own disk: called on every start. */
+  readonly #adapter: ContainerAdapter | (() => ContainerAdapter);
 
-  constructor(adapter: ContainerAdapter) {
+  constructor(adapter: ContainerAdapter | (() => ContainerAdapter)) {
     this.#adapter = adapter;
   }
 
@@ -70,7 +71,8 @@ export class FakeContainer {
     this.httpsIntercepts = new Map();
     this.#token = env[CONTAINER_ENV.token] ?? "";
     this.#daemon = new ContainerDaemon({
-      adapter: this.#adapter,
+      adapter:
+        typeof this.#adapter === "function" ? this.#adapter() : this.#adapter,
       runtimeId: env[CONTAINER_ENV.runtimeId] ?? "unknown"
     });
   }
@@ -213,7 +215,7 @@ const containers = new Map<string, FakeContainer>();
 /** The fake container for one object, kept across that object's restarts. */
 export function containerFor(
   id: DurableObjectId,
-  adapter: ContainerAdapter
+  adapter: ContainerAdapter | (() => ContainerAdapter)
 ): FakeContainer {
   const key = id.toString();
   let container = containers.get(key);

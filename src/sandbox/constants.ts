@@ -6,7 +6,25 @@
  */
 
 /** Bumped when an RPC of the object changes shape, so a caller can tell a busy object still on older code. */
-export const SANDBOX_CONTRACT = 2;
+export const SANDBOX_CONTRACT = 3;
+
+/**
+ * The placeholder host a session's container reaches its own sandbox through:
+ * the daemon for a run's prelude and its memory, the CLI for core's tools. The
+ * sandbox intercepts it, and knows which sandbox asked by the route it
+ * registered, never by anything in the request.
+ */
+export const SESSION_HOST = "session.harness.internal";
+
+/** Where on {@link SESSION_HOST} each is served. */
+export const SESSION_PATHS = {
+  prelude: "/run/prelude",
+  memory: "/run/memory",
+  tools: "/mcp"
+} as const;
+
+/** The input a session compacts its conversation with, and pulls no prelude for. */
+export const COMPACT_INPUT = "/compact";
 
 /**
  * The harness's own root session, which a sandbox keeps for control prompts:

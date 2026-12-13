@@ -1,0 +1,686 @@
+import {
+  inputText,
+  type AdapterContext,
+  type AdapterSession,
+  type AdapterTurn,
+  type ContainerAdapter,
+  type ContainerOutcome,
+  type ContainerInput,
+  type JsonValue
+} from "agents/harness/container/daemon";
+import type {
+  MemoryWrite,
+  MemoryWriteResult
+} from "@dynamicagents/agents-core";
+import type { NoteData } from "@dynamicagents/agents-core/subagent";
+import { COMPACT_INPUT, SESSION_HOST, SESSION_PATHS } from "../constants.js";
+import {
+  encodeSessionEvent,
+  type RunPrelude,
+  type SessionEvent
+} from "../session/wire.js";
+
+/**
+ * A long-lived agent CLI as a harness session: one process per session, kept
+ * between runs, that takes input while it works.
+ *
+ * Runtime-agnostic: the process, the disk and the network are handed in, so
+ * the specs serve it from a Worker the way an image serves it from Node. What
+ * is particular to one CLI is its {@link SessionDriver}.
+ *
+ * **A run is the lines it wrote.** Each input goes to the CLI's stdin as a line
+ * of its own, under an id the driver echoes back as that line's state. A run
+ * ends once every line it wrote is done or cancelled and the CLI has answered
+ * at least once: a line written while a turn ends runs as a turn of its own,
+ * so the answer before it is not the run's last. That earlier answer reaches
+ * the person as text.
+ *
+ * **The process outlives its runs.** It is respawned, resuming its own
+ * conversation, only for a new Definition version or once it has died. Before
+ * each run the sandbox hands over the run's prelude, the Definition and
+ * memory, which the driver renders into the session's home; after it, memory
+ * the CLI changed goes back, each write based on the version it was made from.
+ */
+
+/** The session's disk, as the adapter reads and writes it. Absolute paths. */
+export interface SessionFs {
+  /** Every file under `dir`, at any depth. Empty for a missing directory. */
+  files(dir: string): Promise<string[]>;
+  stat(path: string): Promise<{ size: number; mtimeMs: number } | null>;
+  /** `path`'s bytes from `from` to its end. */
+  read(path: string, from?: number): Promise<Uint8Array>;
+  /**
+   * Write `data` at `offset`, truncating the file there first: `0` replaces
+   * it. Makes the directories above it.
+   */
+  write(
+    path: string,
+    data: Uint8Array | string,
+    offset?: number
+  ): Promise<void>;
+  /** Remove a file or a tree; a missing one is not an error. */
+  rm(path: string): Promise<void>;
+}
+
+/** A process the adapter started. */
+export interface SessionProcess {
+  /** Write one line to its stdin. */
+  write(line: string): void;
+  /** End it: politely, or at once with `force`. */
+  kill(force?: boolean): void;
+}
+
+export type SessionSpawn = (
+  command: SessionCommand,
+  on: {
+    /** One line of stdout, without its newline. */
+    line(text: string): void;
+    /** It exited; `stderr` is what it wrote last. */
+    exit(code: number | null, stderr: string): void;
+  }
+) => SessionProcess;
+
+/** How the driver launches its CLI. */
+export interface SessionCommand {
+  argv: readonly string[];
+  env: Readonly<Record<string, string>>;
+  /** The session's home. */
+  home: string;
+}
+
+/** Where a line the adapter wrote is, as the CLI reports it. */
+export type LineState = "queued" | "started" | "completed" | "cancelled";
+
+/** What one stdout line told the adapter. */
+export type DriverSignal =
+  /** The CLI's own id for its conversation, which a respawn resumes. */
+  | { kind: "conversation"; id: string }
+  /** A line the adapter wrote moved on. */
+  | { kind: "line"; id: string; state: LineState }
+  /** A turn answered. `error` when it ended without an answer. */
+  | { kind: "answer"; text: string; error?: string }
+  /** Something the model said on its way to a tool, for the person, once per `key`. */
+  | { kind: "text"; text: string; key: string }
+  /** An entry of the run's transcript. */
+  | { kind: "note"; note: NoteData }
+  | { kind: "log"; level: "info" | "warn" | "error"; message: string };
+
+/** One CLI, as {@link sessionAdapter} drives it. */
+export interface SessionDriver {
+  /** Reported in the daemon's `hello`, and what the sandbox names as its adapter. */
+  readonly id: string;
+  readonly version: string;
+  /** Who a transcript note says wrote it. */
+  readonly label: string;
+  /** Under the session's home: kept in the sandbox, so a new container resumes. */
+  readonly stateDirs: readonly string[];
+  /** Where the CLI keeps memory files, under the home. */
+  memoryDir(home: string): string;
+  /** Write what the prelude says into the home: everything but memory, which the adapter writes. */
+  render(prelude: RunPrelude, home: string, fs: SessionFs): Promise<void>;
+  /** The process for this home, resuming `resume` when given. */
+  command(input: {
+    home: string;
+    prelude: RunPrelude;
+    resume?: string;
+  }): Omit<SessionCommand, "home">;
+  /** The stdin line for `text`, under the id its state is reported by. */
+  input(text: string, id: string): string;
+  /** The stdin line that stops the turn and cancels every line still queued. */
+  interrupt(requestId: string): string;
+  /** A reader for one run's stdout, keying its notes under `prefix`. */
+  reader(prefix: string): (line: string) => DriverSignal[];
+}
+
+export interface SessionAdapterOptions {
+  driver: SessionDriver;
+  spawn: SessionSpawn;
+  fs: SessionFs;
+  /** The sandbox's session host, through its intercept. Default the global `fetch`. */
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
+  /** Where each session's home is made. */
+  homes: string;
+  /**
+   * Make the home and fill in what it lacks from the image's skeleton, before
+   * anything is restored or rendered into it.
+   */
+  seedHome?(home: string): Promise<void>;
+  /** How long an interrupted run has to wind down before its process is killed. */
+  abortGraceMs?: number;
+  /** How often a running run's state directories are kept. */
+  syncIntervalMs?: number;
+}
+
+/** What the adapter keeps of a session between containers, beside its files. */
+type StateEntry = { kind: "state"; values: { conversation?: string } };
+
+const ABORT_GRACE_MS = 10_000;
+const SYNC_INTERVAL_MS = 5_000;
+/** Most bytes of one mirrored file in one persisted entry. */
+const PIECE_BYTES = 128 * 1024;
+
+/** The session adapter a sandbox image serves. */
+export function sessionAdapter(
+  options: SessionAdapterOptions
+): ContainerAdapter {
+  return {
+    id: options.driver.id,
+    version: options.driver.version,
+    capabilities: ["steer", "resume"],
+    async open(context) {
+      const home = `${options.homes}/${(await sha256(context.session)).slice(0, 32)}`;
+      await options.seedHome?.(home);
+      const mirror = new FileMirror(options.fs, home, options.driver.stateDirs);
+      await mirror.restore(context.restore);
+      return new LiveSession(options, context, home, mirror);
+    }
+  };
+}
+
+/** One run: the lines it wrote and what became of them. */
+class Run {
+  readonly lines = new Map<string, LineState>();
+  /** Steered before the lead line was written, so written straight after it. */
+  readonly held: string[] = [];
+  readonly compaction: boolean;
+  readonly read: (line: string) => DriverSignal[];
+  /** The latest answer, which is the run's last unless another turn follows. */
+  answer: { text: string; error?: string } | undefined;
+  answered = 0;
+  aborting = false;
+  readonly ended: Promise<ContainerOutcome>;
+  #end!: (outcome: ContainerOutcome) => void;
+  #done = false;
+
+  constructor(
+    readonly operationId: string,
+    compaction: boolean,
+    read: (line: string) => DriverSignal[]
+  ) {
+    this.compaction = compaction;
+    this.read = read;
+    this.ended = new Promise((resolve) => (this.#end = resolve));
+  }
+
+  get open(): boolean {
+    return !this.#done;
+  }
+
+  wrote(id: string): void {
+    this.lines.set(id, "queued");
+  }
+
+  /**
+   * Whether every line it wrote has finished and the CLI has answered. A
+   * compaction is not answered, so its line finishing is its end.
+   */
+  settled(): boolean {
+    if (this.lines.size === 0) return false;
+    if (this.answered === 0 && !this.compaction) return false;
+    for (const state of this.lines.values()) {
+      if (state !== "completed" && state !== "cancelled") return false;
+    }
+    return true;
+  }
+
+  end(outcome: ContainerOutcome): void {
+    if (this.#done) return;
+    this.#done = true;
+    this.#end(outcome);
+  }
+}
+
+class LiveSession implements AdapterSession {
+  readonly #options: SessionAdapterOptions;
+  readonly #context: AdapterContext;
+  readonly #home: string;
+  readonly #mirror: FileMirror;
+  #conversation: string | undefined;
+  #process:
+    | {
+        handle: SessionProcess;
+        version: string;
+        prelude: RunPrelude;
+        exited: Promise<void>;
+      }
+    | undefined;
+  #run: Run | undefined;
+  #syncing: Promise<void> = Promise.resolve();
+
+  constructor(
+    options: SessionAdapterOptions,
+    context: AdapterContext,
+    home: string,
+    mirror: FileMirror
+  ) {
+    this.#options = options;
+    this.#context = context;
+    this.#home = home;
+    this.#mirror = mirror;
+    for (const entry of context.restore) {
+      const state = entry as StateEntry;
+      if (
+        state?.kind === "state" &&
+        typeof state.values?.conversation === "string"
+      )
+        this.#conversation = state.values.conversation;
+    }
+  }
+
+  async run(turn: AdapterTurn): Promise<ContainerOutcome> {
+    const text = inputText(turn.input);
+    const compaction = text.trim() === COMPACT_INPUT;
+    // Open before the prelude is read, so an input steered meanwhile is held
+    // for this run rather than queued behind it.
+    const run = new Run(
+      turn.operationId,
+      compaction,
+      this.#options.driver.reader(turn.operationId)
+    );
+    this.#run = run;
+    const abort = () => this.#interrupt(run);
+    turn.signal.addEventListener("abort", abort, { once: true });
+    const sync = setInterval(
+      () => void this.#sync(),
+      this.#options.syncIntervalMs ?? SYNC_INTERVAL_MS
+    );
+    try {
+      // A compaction needs no new Definition, only a process to compact.
+      const prelude =
+        compaction && this.#process
+          ? this.#process.prelude
+          : await this.#pull();
+      if (!compaction || !this.#process) await this.#render(prelude);
+      if (this.#process?.version !== prelude.version)
+        await this.#spawn(prelude);
+      if (turn.signal.aborted) abort();
+      if (run.open && !run.aborting) {
+        this.#write(run, text);
+        for (const steered of run.held.splice(0)) this.#write(run, steered);
+      }
+      const outcome = await run.ended;
+      // Whatever the run ended as: what it wrote is kept.
+      if (!compaction && prelude.memory !== null) {
+        await this.#commitMemory(prelude).catch((err: unknown) =>
+          this.#context.log("warn", `memory not committed: ${String(err)}`)
+        );
+      }
+      return outcome;
+    } finally {
+      clearInterval(sync);
+      turn.signal.removeEventListener("abort", abort);
+      if (this.#run === run) this.#run = undefined;
+      await this.#sync();
+    }
+  }
+
+  /**
+   * Fold `input` into the open run, as a line of its own: `false` while there
+   * is no run to take it, one is being stopped, or it is a compaction, which
+   * leaves the daemon to queue it. A run never ends with one of its lines
+   * unfinished, so an input folded here is always answered by the run.
+   */
+  steer(input: ContainerInput): boolean {
+    const run = this.#run;
+    if (!run?.open || run.aborting || run.compaction) return false;
+    if (run.lines.size === 0) run.held.push(inputText(input));
+    else this.#write(run, inputText(input));
+    return true;
+  }
+
+  async close(): Promise<void> {
+    const process = this.#process;
+    this.#process = undefined;
+    process?.handle.kill();
+    await process?.exited;
+    await this.#sync();
+  }
+
+  #write(run: Run, text: string): void {
+    const id = crypto.randomUUID();
+    run.wrote(id);
+    this.#process!.handle.write(this.#options.driver.input(text, id));
+  }
+
+  /**
+   * Stop the run: the turn, and every line of it still queued. It ends once
+   * every line has finished, as any run does; a process that does not wind
+   * down in time is killed, and the next run resumes its conversation.
+   */
+  #interrupt(run: Run): void {
+    if (!run.open || run.aborting) return;
+    run.aborting = true;
+    const process = this.#process;
+    if (!process || run.lines.size === 0) {
+      run.end({ status: "unanswered", reason: "aborted" });
+      return;
+    }
+    process.handle.write(
+      this.#options.driver.interrupt(`interrupt:${crypto.randomUUID()}`)
+    );
+    setTimeout(() => {
+      if (!run.open) return;
+      this.#context.log("warn", "an interrupted run did not wind down; killed");
+      if (this.#process === process) this.#process = undefined;
+      process.handle.kill(true);
+      run.end({ status: "unanswered", reason: "aborted" });
+    }, this.#options.abortGraceMs ?? ABORT_GRACE_MS);
+  }
+
+  async #pull(): Promise<RunPrelude> {
+    const response = await this.#fetch(SESSION_PATHS.prelude);
+    if (!response.ok)
+      throw new Error(
+        `the sandbox did not hand over the run's prelude: ${response.status} ${await response.text()}`
+      );
+    return (await response.json()) as RunPrelude;
+  }
+
+  async #fetch(path: string, init?: RequestInit): Promise<Response> {
+    const fetcher = this.#options.fetch ?? ((input, i) => fetch(input, i));
+    return fetcher(`http://${SESSION_HOST}${path}`, init);
+  }
+
+  async #render(prelude: RunPrelude): Promise<void> {
+    const fs = this.#options.fs;
+    await this.#options.driver.render(prelude, this.#home, fs);
+    const dir = this.#options.driver.memoryDir(this.#home);
+    await fs.rm(dir);
+    for (const file of prelude.memory ?? []) {
+      const path = inside(dir, file.path);
+      if (path) await fs.write(path, file.content);
+    }
+  }
+
+  /** Memory the run changed, back to the identity, each write on the version it saw. */
+  async #commitMemory(prelude: RunPrelude): Promise<void> {
+    const fs = this.#options.fs;
+    const dir = this.#options.driver.memoryDir(this.#home);
+    const held = new Map((prelude.memory ?? []).map((f) => [f.path, f]));
+    const now = Date.now();
+    const writes: MemoryWrite[] = [];
+    const seen = new Set<string>();
+    for (const file of await fs.files(dir)) {
+      const path = file.slice(dir.length + 1);
+      seen.add(path);
+      const content = new TextDecoder().decode(await fs.read(file));
+      const was = held.get(path);
+      if (was?.content === content) continue;
+      writes.push({
+        path,
+        content,
+        writtenAt: now,
+        basedOn: was?.writtenAt ?? null
+      });
+    }
+    for (const [path, was] of held) {
+      if (!seen.has(path))
+        writes.push({
+          path,
+          content: null,
+          writtenAt: now,
+          basedOn: was.writtenAt
+        });
+    }
+    if (writes.length === 0) return;
+    const response = await this.#fetch(SESSION_PATHS.memory, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ writes })
+    });
+    if (!response.ok)
+      throw new Error(`${response.status} ${await response.text()}`);
+    for (const result of (await response.json()) as MemoryWriteResult[]) {
+      if (!result.applied)
+        this.#context.log(
+          "info",
+          `memory ${result.path} not written: ${result.reason ?? "refused"}`
+        );
+    }
+  }
+
+  /** A new process for `prelude`, resuming the conversation the last one had. */
+  async #spawn(prelude: RunPrelude): Promise<void> {
+    const old = this.#process;
+    this.#process = undefined;
+    if (old) {
+      old.handle.kill();
+      await old.exited;
+      await this.#sync();
+    }
+    const driver = this.#options.driver;
+    const command = driver.command({
+      home: this.#home,
+      prelude,
+      ...(this.#conversation ? { resume: this.#conversation } : {})
+    });
+    let exited!: () => void;
+    const process = {
+      version: prelude.version,
+      prelude,
+      exited: new Promise<void>((resolve) => (exited = resolve)),
+      handle: undefined as unknown as SessionProcess
+    };
+    process.handle = this.#options.spawn(
+      { ...command, home: this.#home },
+      {
+        line: (text) => this.#line(text),
+        exit: (code, stderr) => {
+          // A process this session already let go of, for a respawn or a
+          // close, ends nothing: the run open now is the next process's.
+          const current = this.#process === process;
+          if (current) this.#process = undefined;
+          exited();
+          const run = this.#run;
+          if (current && run?.open)
+            run.end(
+              run.aborting
+                ? { status: "unanswered", reason: "aborted" }
+                : {
+                    status: "unanswered",
+                    reason: `the CLI exited${code === null ? "" : ` ${code}`} mid-run: ${stderr.trim().slice(-2_000) || "no output on stderr"}`
+                  }
+            );
+        }
+      }
+    );
+    this.#process = process;
+  }
+
+  #line(text: string): void {
+    const run = this.#run;
+    if (!run) return;
+    for (const signal of run.read(text)) {
+      switch (signal.kind) {
+        case "conversation":
+          if (signal.id !== this.#conversation) {
+            this.#conversation = signal.id;
+            const entry: StateEntry = {
+              kind: "state",
+              values: { conversation: signal.id }
+            };
+            this.#context.persist([entry as unknown as JsonValue]);
+          }
+          break;
+        case "line": {
+          if (!run.lines.has(signal.id)) break;
+          // A turn starting after an answer: that answer was not the run's last.
+          if (signal.state === "started" && run.answer && !run.answer.error) {
+            if (run.answer.text)
+              this.#emit({
+                kind: "text",
+                text: run.answer.text,
+                key: `${run.operationId}:answer:${run.answered}`
+              });
+            run.answer = undefined;
+          }
+          run.lines.set(signal.id, signal.state);
+          break;
+        }
+        case "answer":
+          run.answer = {
+            text: signal.text,
+            ...(signal.error ? { error: signal.error } : {})
+          };
+          run.answered += 1;
+          break;
+        case "text":
+          this.#emit({ kind: "text", text: signal.text, key: signal.key });
+          break;
+        case "note":
+          this.#emit({
+            kind: "note",
+            note: signal.note,
+            label: this.#options.driver.label
+          });
+          break;
+        case "log":
+          this.#context.log(signal.level, signal.message);
+          break;
+      }
+    }
+    if (run.settled()) {
+      const answer = run.answer;
+      run.end(
+        run.aborting
+          ? { status: "unanswered", reason: "aborted" }
+          : answer?.error
+            ? { status: "unanswered", reason: answer.error }
+            : { status: "done", text: answer?.text ?? "" }
+      );
+    }
+  }
+
+  #emit(event: SessionEvent): void {
+    this.#context.emit({
+      type: "raw",
+      value: encodeSessionEvent(event) as JsonValue
+    });
+  }
+
+  #sync(): Promise<void> {
+    this.#syncing = this.#syncing.then(async () => {
+      try {
+        const entries = await this.#mirror.collect();
+        if (entries.length > 0) this.#context.persist(entries);
+      } catch (err) {
+        this.#context.log("warn", `state not kept: ${String(err)}`);
+      }
+    });
+    return this.#syncing;
+  }
+}
+
+/**
+ * The session's state directories, kept in the sandbox as persisted entries
+ * and written back, in order, in a new container. A conversation file only
+ * grows, so one that grew ships what it gained, and one that changed any other
+ * way ships whole.
+ */
+class FileMirror {
+  readonly #seen = new Map<string, { size: number; mtimeMs: number }>();
+
+  constructor(
+    readonly fs: SessionFs,
+    readonly home: string,
+    readonly dirs: readonly string[]
+  ) {}
+
+  async restore(entries: readonly JsonValue[]): Promise<void> {
+    for (const dir of this.dirs) {
+      const path = inside(this.home, dir);
+      if (path) await this.fs.rm(path);
+    }
+    for (const entry of entries) {
+      const file = entry as {
+        kind?: unknown;
+        path?: unknown;
+        offset?: unknown;
+        data?: unknown;
+      };
+      if (
+        file?.kind !== "file" ||
+        typeof file.path !== "string" ||
+        typeof file.offset !== "number" ||
+        typeof file.data !== "string"
+      )
+        continue;
+      const path = inside(this.home, file.path);
+      if (path) await this.fs.write(path, fromBase64(file.data), file.offset);
+    }
+    for (const file of await this.#files()) {
+      const stat = await this.fs.stat(file);
+      if (stat) this.#seen.set(file, stat);
+    }
+  }
+
+  async collect(): Promise<JsonValue[]> {
+    const entries: JsonValue[] = [];
+    for (const file of await this.#files()) {
+      const stat = await this.fs.stat(file);
+      if (!stat) continue;
+      const seen = this.#seen.get(file);
+      if (seen && seen.size === stat.size && seen.mtimeMs === stat.mtimeMs)
+        continue;
+      const from = seen && stat.size > seen.size ? seen.size : 0;
+      const bytes = await this.fs.read(file, from);
+      const path = file.slice(this.home.length + 1);
+      for (let at = 0; at < Math.max(bytes.length, 1); at += PIECE_BYTES) {
+        entries.push({
+          kind: "file",
+          path,
+          offset: from + at,
+          data: toBase64(bytes.subarray(at, at + PIECE_BYTES))
+        });
+      }
+      this.#seen.set(file, {
+        size: from + bytes.length,
+        mtimeMs: stat.mtimeMs
+      });
+    }
+    return entries;
+  }
+
+  async #files(): Promise<string[]> {
+    const files: string[] = [];
+    for (const dir of this.dirs) {
+      const path = inside(this.home, dir);
+      if (path) files.push(...(await this.fs.files(path)));
+    }
+    return files.sort();
+  }
+}
+
+/** `path` under `root`, or `undefined` for one that climbs out of it. */
+function inside(root: string, path: string): string | undefined {
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") return undefined;
+    parts.push(part);
+  }
+  return parts.length === 0 ? root : `${root}/${parts.join("/")}`;
+}
+
+async function sha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(text)
+  );
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function fromBase64(text: string): Uint8Array {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}

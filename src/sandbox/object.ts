@@ -3,15 +3,14 @@ import {
   ContainerHarness,
   containerAgent,
   type ContainerEgressBinding,
-  type ContainerInstance,
-  type ContainerMessage,
-  type ContainerOperationResult
+  type ContainerInstance
 } from "agents/harness/container";
 import { sha256Hex } from "@dynamicagents/agents-core";
 import {
   installLifecycle,
   type GuardedLifecycle,
-  type LifecycleJobContext
+  type LifecycleJobContext,
+  type LifecycleJobs
 } from "@dynamicagents/agents-core/alarm";
 import {
   DirectoryBackup,
@@ -32,15 +31,9 @@ import {
   CONTROL_SESSION,
   CONTROL_WAKE,
   EGRESS_READY,
-  RUN_DIR,
-  SANDBOX_CONTRACT
+  RUN_DIR
 } from "./constants.js";
-import {
-  isUnder,
-  readRunHeader,
-  SANDBOX_ROOT,
-  withRunHeader
-} from "./header.js";
+import { isUnder, SANDBOX_ROOT } from "./workspace.js";
 import {
   DEFAULT_INSTALL_PLAN,
   installFingerprint,
@@ -91,15 +84,11 @@ const CHECKOUT_MARKS = "/var/lib/da/checkouts";
  * snapshot, and into another sandbox seeded from one.
  */
 const INSTALL_MARKS = "/var/lib/da/installs";
-/** The harness sends SIGKILL this long after SIGINT, then syncs once more. */
-const CLI_KILL_MS = 5_000;
-const CLI_SYNC_MS = 5_000;
-const POLL_WAIT_MS = 20_000;
 
 export interface SandboxObjectConfig {
   /** Log prefix. */
   label: string;
-  /** The adapter the daemon in {@link image} serves CLI sessions with. */
+  /** The adapter the daemon in {@link image} serves sessions with. */
   adapter: string;
   /** The image to start: a key of `ctx.container.images`. Default `app`. */
   image?: string;
@@ -140,22 +129,6 @@ export interface CheckoutRecord {
   dir: string;
   kind: "repo" | "scratch";
   repo?: string;
-}
-
-/** A run's messages as of one poll, each with a digest that changes when the message does. */
-export interface PolledMessage {
-  id: string;
-  digest: string;
-  message: ContainerMessage;
-}
-
-export interface PollResult {
-  contract: number;
-  /** Set once the operation settled. */
-  result?: ContainerOperationResult;
-  messages: PolledMessage[];
-  /** The `from` that skips every message sent so far. */
-  next: number;
 }
 
 export interface SnapshotSeed {
@@ -205,6 +178,7 @@ export abstract class SandboxObjectBase<
   #stopping: Promise<unknown> | undefined;
   /** Reclaimed: its storage is gone, and this instance is about to be. */
   #gone = false;
+  readonly #started: Promise<void>;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -251,7 +225,7 @@ export abstract class SandboxObjectBase<
      * it — and it stops within seconds of the object going quiet (observed). An
      * egress lease or a pool read wakes the object exactly like that.
      */
-    void ctx.blockConcurrencyWhile(async () => {
+    this.#started = ctx.blockConcurrencyWhile(async () => {
       this.#migrate();
       await this.#wake.start();
     });
@@ -266,16 +240,56 @@ export abstract class SandboxObjectBase<
     await this.#wake.jobs.cancel(WAKES[wake]);
   }
 
+  // --- what a subclass builds on ---------------------------------------------
+
+  /** Settled once the lifecycle has started, inside the constructor's `blockConcurrencyWhile`. */
+  protected get started(): Promise<void> {
+    return this.#started;
+  }
+
+  /** The harness driving this object's container. */
+  protected get harness(): ContainerHarness {
+    return this.#harness;
+  }
+
+  /** The object's lifecycle jobs, for a subclass's own, which {@link sandboxJobs} answers. */
+  protected get jobs(): LifecycleJobs {
+    return this.#wake.jobs;
+  }
+
+  /**
+   * A subclass's own jobs, by `fn`: what {@link onJob} runs for a job none of
+   * this class's wakes answers. Prefixed, as this class's are, because a job
+   * id is unique across the whole lifecycle.
+   */
+  protected sandboxJobs(): Readonly<
+    Record<string, (context: LifecycleJobContext) => Promise<void>>
+  > {
+    return {};
+  }
+
+  /**
+   * Look for a container the harness started on its own while work is open,
+   * as a submission does (see `#onEgressWatch`).
+   */
+  protected async watchEgress(): Promise<void> {
+    await this.#arm("egressWatch", Date.now() + EGRESS_WATCH_MS);
+  }
+
   /**
    * A wake come due. Public because the lifecycle finds it by name.
    *
    * A failure is logged here because nothing else reports it: the lifecycle
    * retries within the alarm and then deletes the job without a word.
    */
-  async onJob({ job, attempt }: LifecycleJobContext): Promise<void> {
+  async onJob(context: LifecycleJobContext): Promise<void> {
+    const { job, attempt } = context;
+    const theirs = this.sandboxJobs();
     const run = Object.hasOwn(this.#wakes, job.fn)
       ? this.#wakes[job.fn as Wake]
-      : undefined;
+      : Object.hasOwn(theirs, job.fn)
+        ? () => theirs[job.fn]!(context)
+        : undefined;
     if (!run) {
       console.error(`[${this.#cfg.label}] a job no wake answers to`, {
         id: this.ctx.id.toString(),
@@ -311,19 +325,10 @@ export abstract class SandboxObjectBase<
 
   #migrate(): void {
     const sql = this.ctx.storage.sql;
-    sql.exec(`CREATE TABLE IF NOT EXISTS sandbox_runs (
-      run_id TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      cwd TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      stopped_at INTEGER
-    )`);
-    // Which run submitted each operation: runs that share a session share its
-    // operations, and a stop is one run's.
-    sql.exec(`CREATE TABLE IF NOT EXISTS sandbox_operations (
-      operation_id TEXT PRIMARY KEY,
-      run_id TEXT NOT NULL
-    )`);
+    // A sandbox no longer runs a CLI per run: a session sandbox
+    // (`./session/object.ts`) keeps its runs on core's ledger.
+    sql.exec("DROP TABLE IF EXISTS sandbox_runs");
+    sql.exec("DROP TABLE IF EXISTS sandbox_operations");
     sql.exec(`CREATE TABLE IF NOT EXISTS sandbox_checkouts (
       dir TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
@@ -480,8 +485,11 @@ export abstract class SandboxObjectBase<
     }
   }
 
-  /** Why the container may not stop now, if it may not. */
-  async #busy(): Promise<string | undefined> {
+  /**
+   * Why the container may not stop now, if it may not. A subclass adds what
+   * its own work holds open.
+   */
+  protected async busyReason(): Promise<string | undefined> {
     if ((await this.#harness.pending()).length > 0)
       return "a run is still open";
     if (this.#running > 0) return "a command is still running";
@@ -633,251 +641,6 @@ export abstract class SandboxObjectBase<
         user: `${AGENT_UID}:${AGENT_GID}`
       })
     );
-  }
-
-  // --- runs ------------------------------------------------------------------
-
-  /**
-   * The harness session a run lives in, made on first ask.
-   *
-   * The harness refuses a session id it did not mint, so a run's own id maps to
-   * one here. A run may instead carry on another run's conversation: `continues`
-   * shares its session, and `forkOf` branches a new one from it. Either only
-   * works inside one object, since the conversation's files are this one's, and
-   * only in the same `cwd`, since the CLI files a conversation by directory.
-   */
-  async createRun(
-    runId: string,
-    options: { cwd: string; forkOf?: string; continues?: string }
-  ): Promise<{ sessionId: string; created: boolean }> {
-    this.#confine(options.cwd);
-    await this.#touch();
-    const existing = this.#runRow(runId);
-    if (existing) return { sessionId: existing.session_id, created: false };
-    if (options.forkOf !== undefined && options.continues !== undefined)
-      throw new Error(
-        "a run either continues another run or forks it, not both"
-      );
-    const of = options.forkOf ?? options.continues;
-    let sessionId: string;
-    if (of !== undefined) {
-      const from = this.#runRow(of);
-      if (!from) throw new Error(`no run ${of} in this sandbox to carry on`);
-      if (from.cwd !== options.cwd)
-        throw new Error(
-          `run ${of} worked in ${from.cwd}, so a run carrying it on cannot work in ${options.cwd}`
-        );
-      sessionId =
-        options.forkOf !== undefined
-          ? (await this.#harness.sessions.fork(from.session_id)).id
-          : from.session_id;
-    } else {
-      sessionId = (await this.#harness.sessions.create()).id;
-    }
-    this.ctx.storage.sql.exec(
-      "INSERT INTO sandbox_runs (run_id, session_id, cwd, created_at) VALUES (?, ?, ?, ?)",
-      runId,
-      sessionId,
-      options.cwd,
-      Date.now()
-    );
-    return { sessionId, created: true };
-  }
-
-  #runRow(
-    runId: string
-  ):
-    { session_id: string; cwd: string; stopped_at: number | null } | undefined {
-    return this.ctx.storage.sql
-      .exec<{ session_id: string; cwd: string; stopped_at: number | null }>(
-        "SELECT session_id, cwd, stopped_at FROM sandbox_runs WHERE run_id = ?",
-        runId
-      )
-      .toArray()[0];
-  }
-
-  /** Record `operationId` as `runId`'s, before it is submitted; refuse one another run submitted. */
-  #own(runId: string, operationId: string): void {
-    const sql = this.ctx.storage.sql;
-    sql.exec(
-      "INSERT OR IGNORE INTO sandbox_operations (operation_id, run_id) VALUES (?, ?)",
-      operationId,
-      runId
-    );
-    const owner = sql
-      .exec<{ run_id: string }>(
-        "SELECT run_id FROM sandbox_operations WHERE operation_id = ?",
-        operationId
-      )
-      .one().run_id;
-    if (owner !== runId)
-      throw new Error(
-        `operation ${operationId} is run ${owner}'s, so run ${runId} cannot submit it`
-      );
-  }
-
-  /** Refuse a turn of a run that was stopped: it takes no more. */
-  #refuseStopped(runId: string): void {
-    if (this.#runRow(runId)?.stopped_at != null)
-      throw new Error(`run ${runId} was stopped, so it takes no more turns`);
-  }
-
-  #session(runId: string) {
-    const row = this.#runRow(runId);
-    if (!row) throw new Error(`no run ${runId} in this sandbox`);
-    return this.#harness.session(row.session_id);
-  }
-
-  /**
-   * Durably submit one turn of a run. `operationId` is the caller's, so a
-   * retried submit is the same operation; a settled one comes back as it ended,
-   * which is why a caller resubmitting after a lost container uses a new one.
-   *
-   * Every turn runs in the run's `cwd`: a turn with no run header gets one, and
-   * a header naming another directory is refused.
-   *
-   * A stopped run takes no turn, checked before and after the turn is queued:
-   * a submission still starting the container when its run is stopped would
-   * otherwise start a CLI after the stop, with nobody left polling it.
-   */
-  async submit(
-    runId: string,
-    text: string,
-    operationId: string
-  ): Promise<{ operationId: string; accepted: boolean }> {
-    const row = this.#runRow(runId);
-    if (!row) throw new Error(`no run ${runId} in this sandbox`);
-    const { header, prompt } = readRunHeader(text);
-    if (header && header.cwd !== row.cwd) {
-      throw new Error(
-        `run ${runId} works in ${row.cwd}, so a turn of it cannot run in ${header.cwd}`
-      );
-    }
-    const turn = header ? text : withRunHeader({ cwd: row.cwd }, prompt);
-    this.#refuseStopped(runId);
-    this.#own(runId, operationId);
-    await this.ensureRunning();
-    this.#refuseStopped(runId);
-    const session = this.#harness.session(row.session_id);
-    const receipt = await this.#hold(() =>
-      session.submit(turn, { operationId })
-    );
-    if (this.#runRow(runId)?.stopped_at != null) {
-      await session.abort(receipt.operationId);
-      throw new Error(`run ${runId} was stopped, so it takes no more turns`);
-    }
-    await this.#arm("egressWatch", Date.now() + EGRESS_WATCH_MS);
-    return { operationId: receipt.operationId, accepted: receipt.accepted };
-  }
-
-  /**
-   * One operation's state, waiting up to `waitMs` for it to settle.
-   *
-   * Only stored messages reach here: the harness keeps a run's messages and
-   * nothing it streamed live. Those of this operation only, so a forked run does
-   * not report its parent's history, each with a digest, because a message is
-   * replaced in place as its tool calls finish.
-   *
-   * `from` skips that many of them, so a long run is not sent whole on every
-   * poll; pass the last poll's `next`. A message replaced behind `from` is not
-   * sent again, so a caller passes it only for an adapter that never replaces
-   * one.
-   */
-  async poll(
-    runId: string,
-    operationId: string,
-    waitMs = POLL_WAIT_MS,
-    from = 0
-  ): Promise<PollResult> {
-    await this.#touch();
-    const session = this.#session(runId);
-    let result: ContainerOperationResult | undefined;
-    try {
-      result = await session.wait(
-        operationId,
-        AbortSignal.timeout(Math.min(waitMs, POLL_WAIT_MS))
-      );
-    } catch (err) {
-      if (!isAbort(err)) throw err;
-    }
-    if (!result && this.#container.running)
-      await this.#prepareRuntime().catch(() => undefined);
-    const own = (await session.messages()).filter(
-      (message) =>
-        message.operationId === operationId && message.role === "assistant"
-    );
-    const messages: PolledMessage[] = [];
-    for (const message of own.slice(from)) {
-      messages.push({
-        id: message.id,
-        digest: await digest(message.parts),
-        message
-      });
-    }
-    return {
-      contract: SANDBOX_CONTRACT,
-      ...(result ? { result } : {}),
-      messages,
-      next: Math.max(from, own.length)
-    };
-  }
-
-  /**
-   * Stop a run and let its CLI finish leaving.
-   *
-   * The harness settles an abort at once, while the CLI is still exiting — a
-   * SIGINT, a SIGKILL a few seconds later, then one last sync of its session
-   * files. Committing or stopping before that loses what it wrote last, or
-   * races git's index lock. So this waits for no CLI to be left, and one sync.
-   *
-   * A stopped run takes no more turns. Its conversation goes on, if it does, in
-   * a run that `continues` it — whose operations share the session, so only
-   * this run's own are aborted.
-   */
-  async stopRun(runId: string): Promise<{ stopped: boolean }> {
-    await this.#touch();
-    const row = this.#runRow(runId);
-    if (!row) throw new Error(`no run ${runId} in this sandbox`);
-    const sql = this.ctx.storage.sql;
-    // Marked first, so a submission of it still on its way in refuses itself.
-    sql.exec(
-      "UPDATE sandbox_runs SET stopped_at = ? WHERE run_id = ? AND stopped_at IS NULL",
-      Date.now(),
-      runId
-    );
-    const own = new Set(
-      sql
-        .exec<{ operation_id: string }>(
-          "SELECT operation_id FROM sandbox_operations WHERE run_id = ?",
-          runId
-        )
-        .toArray()
-        .map((each) => each.operation_id)
-    );
-    const session = this.#harness.session(row.session_id);
-    let stopped = false;
-    for (const open of await this.#harness.pending({
-      session: row.session_id
-    })) {
-      if (own.has(open.operationId))
-        stopped = (await session.abort(open.operationId)) || stopped;
-    }
-    if (this.#container.running) {
-      const until = Date.now() + CLI_KILL_MS + 10_000;
-      while (Date.now() < until && (await this.#cliAlive())) await sleep(500);
-      await sleep(CLI_SYNC_MS);
-    }
-    return { stopped };
-  }
-
-  async #cliAlive(): Promise<boolean> {
-    const probe = await this.#rootExec([
-      "sh",
-      "-c",
-      // `[n]` so the pattern does not match this probe's own command line.
-      "for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q -- '--output-format stream-jso[n]' && exit 0; done; exit 1"
-    ]);
-    return probe.exitCode === 0;
   }
 
   // --- snapshots and backups ---------------------------------------------------
@@ -1048,7 +811,7 @@ export abstract class SandboxObjectBase<
    */
   async release(): Promise<{ released: boolean; reason?: string }> {
     return this.#exclusive(async () => {
-      const busy = await this.#busy();
+      const busy = await this.busyReason();
       if (busy) return { released: false, reason: busy };
       if (this.#container.running) {
         await this.#backupAll();
@@ -1390,7 +1153,7 @@ export abstract class SandboxObjectBase<
 
   // --- reclaim and debug ---------------------------------------------------------
 
-  /** Empty a sandbox nobody has used in `maxIdleMs`: backups, storage and all. */
+  /** Empty a sandbox nobody has used in `maxIdleMs`: its container and backups, and what {@link reclaimStorage} says. */
   async reclaimIfIdle(
     maxIdleMs: number
   ): Promise<{ reclaimed: boolean; idleMs: number }> {
@@ -1405,7 +1168,7 @@ export abstract class SandboxObjectBase<
     if (lastUsed === 0 || idleMs < maxIdleMs)
       return { reclaimed: false, idleMs };
     // Last use is when work began, so what is still working is asked directly.
-    if (await this.#busy()) return { reclaimed: false, idleMs };
+    if (await this.busyReason()) return { reclaimed: false, idleMs };
     if (this.#container.running) await this.#container.destroy("reclaimed");
     const backups = this.#backups();
     for (const row of this.#checkouts()) {
@@ -1415,12 +1178,21 @@ export abstract class SandboxObjectBase<
           .catch(() => undefined);
       }
     }
+    await this.reclaimStorage();
+    return { reclaimed: true, idleMs };
+  }
+
+  /**
+   * What a reclaim leaves once the container and the backups are gone: by
+   * default nothing, and this instance ends, since it still holds the state it
+   * deleted. A subclass whose storage outlives its container overrides it.
+   */
+  protected async reclaimStorage(): Promise<void> {
     this.#gone = true;
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     // After the reply: this instance still holds the state just deleted.
     setTimeout(() => this.ctx.abort("sandbox reclaimed"), 0);
-    return { reclaimed: true, idleMs };
   }
 
   /** For acceptance runs only, behind a secret: reset this object, destroy its container, or run as root. */
@@ -1507,27 +1279,4 @@ function isNotFound(err: unknown): boolean {
     "code" in err &&
     (err as { code?: unknown }).code === "ENOENT"
   );
-}
-
-function isAbort(err: unknown): boolean {
-  return (
-    err instanceof Error &&
-    (err.name === "AbortError" ||
-      err.name === "TimeoutError" ||
-      /abort/i.test(err.message))
-  );
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/**
- * `value`, as the digest a poll returns beside a message.
- *
- * Nothing stores it: a poll composes it again for every message it answers
- * with, so the width has only to tell two messages apart.
- */
-async function digest(value: unknown): Promise<string> {
-  return (await sha256Hex(JSON.stringify(value))).slice(0, 24);
 }

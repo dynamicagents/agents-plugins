@@ -3375,123 +3375,6 @@ describe("repo_fetch", () => {
   });
 });
 
-describe("a host that keeps worktrees", () => {
-  const worktrees = () => {
-    const asked: string[] = [];
-    return {
-      asked,
-      seam: {
-        list: async () => {
-          asked.push("list");
-          return "listed";
-        },
-        use: async (branch?: string) => {
-          asked.push(`use ${branch ?? "(checkout)"}`);
-          return "switched";
-        },
-        release: async (branch: string) => {
-          asked.push(`release ${branch}`);
-          return "released";
-        }
-      }
-    };
-  };
-  const plugin = (config: Partial<RepoConfig>) =>
-    repo({
-      exec: recorder().exec,
-      git: gitRecorder().git,
-      token: () => TOKEN,
-      ...config
-    });
-
-  it("offers the switch only when the host keeps worktrees", () => {
-    // Which is how a sub-agent goes without it: the host passes `worktrees` to
-    // the parent's install and not to the sub-agent's.
-    const { seam } = worktrees();
-    const names = (config: Partial<RepoConfig>) =>
-      Object.keys(plugin(config).tools!(testPluginContext()));
-
-    expect(names({ worktrees: seam })).toEqual(
-      expect.arrayContaining(["repo_worktree", "repo_worktrees"])
-    );
-    expect(names({})).not.toContain("repo_worktree");
-    expect(names({})).not.toContain("repo_worktrees");
-  });
-
-  it("passes the host's answers through, and checks a branch's shape first", async () => {
-    const { asked, seam } = worktrees();
-    const main = plugin({ worktrees: seam }).tools!(testPluginContext());
-
-    expect(await run(main, "repo_worktrees", {})).toBe("listed");
-    expect(
-      await run(main, "repo_worktrees", { release: "claude-coordinator/t/1" })
-    ).toBe("released");
-    expect(
-      await run(main, "repo_worktree", { branch: "claude-coordinator/t/1" })
-    ).toBe("switched");
-    expect(await run(main, "repo_worktree", {})).toBe("switched");
-    expect(await run(main, "repo_worktree", { branch: "--help" })).toMatch(
-      /not a plain branch name/
-    );
-    // Empty is no branch at all, not the host's to interpret.
-    expect(await run(main, "repo_worktree", { branch: "" })).toMatch(
-      /not a plain branch name/
-    );
-    expect(await run(main, "repo_worktrees", { release: "" })).toMatch(
-      /not a plain branch name/
-    );
-    expect(asked).toEqual([
-      "list",
-      "release claude-coordinator/t/1",
-      "use claude-coordinator/t/1",
-      "use (checkout)"
-    ]);
-  });
-
-  /**
-   * The model on its own checkout, pushing a name it made up while the work sits
-   * on a writing sub-agent's branch: the refusal shows where that is.
-   */
-  it("puts the host's worktrees in a refusal to push nothing", async () => {
-    const { exec } = recorder({
-      "rev-parse --verify --quiet": { success: false },
-      "rev-list --count": { stdout: "0" }
-    });
-    const { asked, seam } = worktrees();
-    const result = await run(tools(exec, { worktrees: seam }), "repo_push", {
-      dir: "/w/r",
-      branch: "docs/readme"
-    });
-
-    expect(result).toMatch(/committed on a different branch\.\n\nlisted$/);
-    expect(result).not.toContain("repo_status");
-    expect(asked).toEqual(["list"]);
-  });
-
-  it("still refuses when the host cannot list its worktrees", async () => {
-    const { exec } = recorder({
-      "rev-list --count": { stdout: "0" }
-    });
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const result = await run(
-      tools(exec, {
-        worktrees: {
-          ...worktrees().seam,
-          list: async () => {
-            throw new Error("storage gone");
-          }
-        }
-      }),
-      "repo_push",
-      { dir: "/w/r", branch: "coder/x" }
-    );
-    warn.mockRestore();
-
-    expect(result).toMatch(/refusing to push "coder\/x"/);
-    expect(result).toContain("check repo_status and repo_diff");
-  });
-});
-
 describe("a pull request's checks", () => {
   const SHA = "abc1234def5678";
 
@@ -3694,11 +3577,6 @@ describe("choosing the tools", () => {
       exec: recorder().exec,
       git: gitRecorder().git,
       token: () => TOKEN,
-      worktrees: {
-        list: async () => "",
-        use: async () => "",
-        release: async () => ""
-      },
       ...(selection ? { tools: selection } : {})
     });
   const contextOf = async (p: ReturnType<typeof repo>) =>
@@ -3729,8 +3607,7 @@ describe("choosing the tools", () => {
       "repo_clone",
       "repo_pr_view",
       "repo_pr_threads",
-      "repo_pr_checks",
-      "repo_worktrees"
+      "repo_pr_checks"
     ] as const;
     const some = plugin(chosen);
     const ctx = testPluginContext({ runtime: () => undefined });

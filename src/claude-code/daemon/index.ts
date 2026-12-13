@@ -1,163 +1,160 @@
 /**
- * `@dynamicagents/agents-plugins/claude-code/daemon` — Claude Code as a sandbox
- * daemon's CLI. Node-only, like the daemon it plugs into.
+ * `@dynamicagents/agents-plugins/claude-code/daemon` — Claude Code as a
+ * session sandbox's CLI: the driver `serveSandboxDaemon` runs one long-lived
+ * `claude -p --input-format stream-json` with. Node-only, like the daemon it
+ * plugs into.
  *
- * The launch is this package's: permission mode, effort, model, a named JSON
- * schema, resume and fork, per turn from the run header. The parse is this package's too
- * (`../events.ts`), not the harness preset's, because a transcript card reads
- * a tool's own record of what it did and the preset keeps only the text.
- *
- * What a turn produced reaches the host as the harness stores it: a message
- * per transcript note, never emitted twice, then one outcome. Both are encoded
- * by `../harness-wire.ts`.
+ * The parse is this package's (`../events.ts`), not the harness preset's,
+ * because a transcript card reads a tool's own record of what it did and the
+ * preset keeps only the text.
  *
  * A bundler marks `cloudflare:*` external. The cards reach core's `/artifacts`,
  * whose other modules import `cloudflare:workers`; core is `sideEffects: false`,
- * so they are dropped, but only once the import resolves (measured: a 70 KB
- * bundle with no `cloudflare:` import left).
+ * so they are dropped, but only once the import resolves.
  */
 import type {
-  ContainerEvent,
-  ContainerOutcome
-} from "agents/harness/container/daemon";
-import type { CliCommand } from "agents/harness/container/runtime";
-import type {
-  SandboxCliTurn,
-  SandboxDaemonOptions
-} from "../../sandbox/daemon/index.js";
-import type { EffortLevel, PermissionMode } from "../config.js";
+  DriverSignal,
+  SessionDriver,
+  SessionFs
+} from "../../sandbox/daemon/session-adapter.js";
+import type { RunPrelude } from "../../sandbox/session/wire.js";
+import { SESSION_HOST, SESSION_PATHS } from "../../sandbox/constants.js";
+import type { EffortLevel } from "../config.js";
 import {
   parseStream,
   toProgress,
-  type ClaudeCodeResult,
-  type RateLimitInfo
+  type ClaudeCodeEvent,
+  type ClaudeCodeResult
 } from "../events.js";
 import {
   ANTHROPIC_PLACEHOLDER_HOST,
-  encodeNote,
-  encodeRunEnd,
-  encodeSessionId
-} from "../harness-wire.js";
-import { CREDENTIAL_PLACEHOLDER } from "../placeholder.js";
+  CREDENTIAL_PLACEHOLDER
+} from "../placeholder.js";
+import { VERIFIED_CLAUDE_CODE_VERSION } from "../verified.js";
 
-export interface ClaudeCodeDaemonOptions {
-  /** Reported in the daemon's `hello`, and what the sandbox object names as its adapter. */
-  id: string;
-  /** The JSON schemas a run header may name, by name. */
-  schemas: Readonly<Record<string, Record<string, unknown>>>;
-  /** For a run whose header names none. */
+export interface ClaudeCodeDriverOptions {
+  /** Reported in the daemon's `hello`, and what the sandbox's config names as its adapter. */
+  id?: string;
+  /** Unset, the CLI picks its own. */
   model?: string;
+  /** See {@link EffortLevel}. */
   effort?: EffortLevel;
-  /** A `build` run's mode. A `plan` run is always `plan`. */
-  permissionMode?: PermissionMode;
-  /** Who the session's own commits are attributed to — every git it starts, a submodule's and an amend's included. */
+  /** Who the session's own commits are attributed to: every git it starts, a submodule's and an amend's included. */
   author?: { name: string; email: string };
+  /** Caps on the CLI's own subagent tree, which the run's transcript does not show. */
   maxSubagentDepth?: number;
   maxConcurrentSubagents?: number;
   /** More environment for the session. Never a credential: it is the container's. */
   env?: Readonly<Record<string, string>>;
 }
 
-/** What the end of stderr is kept to, when a process leaves with no result. */
-const STDERR_KEPT = 2_000;
+/** The session's own files, under its home: none of them mirrored. */
+const HARNESS_DIR = ".harness";
 
-/** Claude Code, as `serveSandboxDaemon`'s `cli`. */
-export function claudeCodeDaemonCli(
-  options: ClaudeCodeDaemonOptions
-): SandboxDaemonOptions["cli"] {
+/** Claude Code, as a session sandbox runs it. */
+export function claudeCodeDriver(
+  options: ClaudeCodeDriverOptions = {}
+): SessionDriver {
   // Moved, the conversations land outside `.claude/projects`, which is all the
-  // harness mirrors, and a lost container could not resume one.
+  // sandbox mirrors, and a lost container could not resume one.
   if (options.env && "CLAUDE_CONFIG_DIR" in options.env) {
     throw new Error(
       "claude-code: CLAUDE_CONFIG_DIR cannot be set through `env`: each session " +
         "keeps its conversations under its own home's .claude/projects, which " +
-        "is what the harness keeps for a lost container to resume from"
+        "is what the sandbox keeps for a lost container to resume from"
     );
   }
   return {
-    id: options.id,
-    // Where the CLI keeps its conversations, under the session's home: the
-    // daemon mirrors them to the object, so a lost container resumes them.
+    id: options.id ?? "claude-code",
+    version: VERIFIED_CLAUDE_CODE_VERSION,
+    label: "Claude Code",
     stateDirs: [".claude/projects"],
-    command: (turn) => command(options, turn),
-    parser: (turn) => parser(turn.operationId)
+    memoryDir: (home) => `${home}/${HARNESS_DIR}/memory`,
+    render,
+    command: ({ home, prelude, resume }) => ({
+      argv: argv(options, home, prelude, resume),
+      env: sessionEnv(options)
+    }),
+    input: (text, id) =>
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: text },
+        parent_tool_use_id: null,
+        uuid: id
+      }),
+    // `cancel_queued`, or the lines steered in and not yet read run at once as
+    // a turn nobody is waiting for.
+    interrupt: (requestId) =>
+      JSON.stringify({
+        type: "control_request",
+        request_id: requestId,
+        request: { subtype: "interrupt", cancel_queued: true }
+      }),
+    reader
   };
 }
 
 /**
- * One turn's command.
+ * The process, which outlives the run that starts it.
  *
- * `stream-json` with `--verbose`, because the stream is the only way to report
- * progress before a run of minutes ends, and without `--verbose` the CLI emits
- * only the final result even in stream mode. The mode is always passed, never
- * left to the CLI's own — see `../config.ts` `ClaudeCodeConfig.permissionMode`.
+ * `bypassPermissions`, because `-p` is headless and its headless path denies
+ * whatever another mode would ask about: Write, Edit and every Bash command. A
+ * session on any other mode reads the checkout and changes nothing. What makes
+ * that acceptable is the container: it holds no credential, which the egress
+ * swaps in on the Worker side, and it already runs a cloned repository's
+ * install scripts and tests.
  *
- * A resumed turn's prompt is the next user turn. An id whose conversation is
- * not there is not a failed session: the CLI emits a `result` naming it, with
- * no model call and nothing billed. A fork continues the conversation under a
- * new id, which is what a change of mode wants — a plan's conversation stays
- * whole for an edit afterwards.
+ * `--system-prompt-snapshot off`, because by default a conversation keeps the
+ * system prompt and tool list its first request had, through every resume
+ * until it is compacted: a resumed process given a new soul and new servers
+ * still sent the old ones. Off, the resume sends the new, and within one
+ * process both stay byte-identical, so the prompt cache holds.
  *
- * What is absent: no `--bare` and no `--settings` override. A cloned
- * repository's `CLAUDE.md`, skills and hooks are what make the agent good at
- * it, and the container already runs that repository's `postinstall` and test
- * suite by design.
+ * No `--bare`, and no override of a cloned repository's settings: its
+ * `CLAUDE.md`, skills and hooks are what make the agent good at it.
  */
-function command(
-  options: ClaudeCodeDaemonOptions,
-  turn: SandboxCliTurn
-): CliCommand {
-  const header = turn.header;
-  const mode: PermissionMode =
-    header?.mode === "plan"
-      ? "plan"
-      : (options.permissionMode ?? "bypassPermissions");
-  const argv = [
+function argv(
+  options: ClaudeCodeDriverOptions,
+  home: string,
+  prelude: RunPrelude,
+  resume: string | undefined
+): string[] {
+  const args = [
     "claude",
     "-p",
+    "--input-format",
+    "stream-json",
     "--output-format",
     "stream-json",
     "--verbose",
     "--permission-mode",
-    mode
+    "bypassPermissions",
+    "--system-prompt-snapshot",
+    "off"
   ];
-  const sessionId = turn.state.sessionId;
-  if (sessionId) {
-    argv.push("--resume", sessionId);
-    if (header?.fork) argv.push("--fork-session");
-  }
-  const model = header?.model ?? turn.settings.model ?? options.model;
-  if (model) argv.push("--model", model);
-  const effort = header?.effort ?? options.effort;
-  if (effort) argv.push("--effort", effort);
-  if (header?.schema !== undefined) {
-    const schema = options.schemas[header.schema];
-    if (!schema)
-      throw new Error(`no schema named ${header.schema} in this image`);
-    argv.push("--json-schema", JSON.stringify(schema));
-  }
-  return { argv, stdin: turn.prompt, env: sessionEnv(options) };
+  if (options.model) args.push("--model", options.model);
+  if (options.effort) args.push("--effort", options.effort);
+  if (resume) args.push("--resume", resume);
+  if (prelude.definition.soul)
+    args.push("--append-system-prompt", prelude.definition.soul);
+  args.push("--mcp-config", `${home}/${HARNESS_DIR}/mcp.json`);
+  return args;
 }
 
 /**
  * The session's environment. No autoupdate: the image is pinned, and an update
- * would move the wire shape the egress and the parser are written against,
- * mid-run. No nonessential traffic: telemetry and feature-flag fetches, off at
- * the source. The CLI runs as the agent rather than root, so no `IS_SANDBOX`,
- * and each session has its own home, so no `CLAUDE_CONFIG_DIR`.
+ * would move the wire shape the egress and the parser are written against. No
+ * nonessential traffic: telemetry and feature-flag fetches, off at the source.
  *
  * Git's identity is an environment, not a `git config`: every git the session
- * starts inherits it — a superproject's submodules, a scratch clone — and it
- * outranks every config level. Both pairs, because an amend or a rebase keeps
- * the author and stamps a fresh committer. Applied after `env`, so the four
- * keys are one answer.
+ * starts inherits it, and it outranks every config level. Both pairs, because
+ * an amend or a rebase keeps the author and stamps a fresh committer. Applied
+ * after `env`, so the four keys are one answer.
  *
  * The credential and its base URL are applied last, so a deployment's `env`
- * cannot point the CLI at a real one. What other hosts need — git's and `gh`'s
- * placeholders — the CLI inherits from the daemon, whose environment the
- * sandbox fills from its egress rules.
+ * cannot point the CLI at a real one.
  */
-function sessionEnv(options: ClaudeCodeDaemonOptions): Record<string, string> {
+function sessionEnv(options: ClaudeCodeDriverOptions): Record<string, string> {
   const author = options.author;
   return {
     DISABLE_AUTOUPDATER: "1",
@@ -188,85 +185,252 @@ function sessionEnv(options: ClaudeCodeDaemonOptions): Record<string, string> {
   };
 }
 
-function parser(operationId: string) {
-  let thinkingFrom: number | undefined;
-  /** Notes so far, which positions each note's key. */
-  let n = 0;
-  let result: ClaudeCodeResult | undefined;
-  let rateLimit: RateLimitInfo | undefined;
-  let sessionId: string | undefined;
+/** Which skill folders the last render wrote, so a skill the Definition dropped goes too. */
+const SKILLS_WRITTEN = `${HARNESS_DIR}/skills.json`;
+/** What the `PreCompact` hook prints: the deployment's instructions for a compaction. */
+const COMPACT_FILE = `${HARNESS_DIR}/compact.md`;
 
-  return {
-    line(line: string) {
-      const at = Date.now();
-      const parsed = parseStream(`${line}\n`, {
-        now: at,
-        ...(thinkingFrom === undefined ? {} : { thinkingFrom })
-      });
-      thinkingFrom = parsed.thinkingFrom;
-      // The resume state the harness hands the next turn of this session.
-      let state: { sessionId: string } | undefined;
-      for (const event of parsed.events) {
-        if (event.kind === "init") {
-          sessionId = event.sessionId;
-          state = { sessionId };
-        } else if (event.kind === "rateLimit") rateLimit = event.info;
-        else if (event.kind === "result") result = event.result;
-      }
-      const message = (id: string, text: string): ContainerEvent => ({
-        type: "message",
-        message: {
-          id: `${operationId}:${id}`,
-          role: "assistant",
-          parts: [{ type: "text", text }],
-          operationId,
-          createdAt: at
-        }
-      });
-      const events: ContainerEvent[] = [];
-      if (state)
-        events.push(message("session", encodeSessionId(state.sessionId)));
-      const notes = toProgress(parsed.events, n);
-      n += notes.length;
-      for (const note of notes)
-        events.push(message(note.key, encodeNote(note)));
-      if (parsed.skipped > 0) {
-        console.warn("[claude-code] a stream line was not recognised", {
-          operationId,
-          sample: parsed.sample
-        });
-      }
-      return { events, ...(state ? { state } : {}) };
-    },
-    /**
-     * The outcome, once the process has exited — the harness settles nothing
-     * before that either. A result with the code the CLI exited with, since a
-     * result can be an error it exits non-zero on; with no result, its stderr.
-     */
-    end(exit: {
-      readonly code: number | null;
-      readonly stderr: string;
-    }): ContainerOutcome {
-      if (result) {
-        return {
-          status: "done",
-          text: encodeRunEnd({
-            result,
-            exitCode: exit.code,
-            ...(rateLimit ? { rateLimit } : {}),
-            ...(sessionId ? { sessionId } : {})
-          })
-        };
-      }
-      return {
-        status: "unanswered",
-        reason: encodeRunEnd({
-          exitCode: exit.code,
-          stderr: exit.stderr.slice(-STDERR_KEPT),
-          ...(rateLimit ? { rateLimit } : {}),
-          ...(sessionId ? { sessionId } : {})
-        })
-      };
-    }
+/**
+ * The Definition, in the home: the servers the CLI is launched with, the
+ * skills under `.claude/skills`, and the user settings this driver owns, merged
+ * into whatever the image's skeleton put there.
+ *
+ * `harness` is core's tools at the session host, loaded up front (`alwaysLoad`)
+ * so `ask_user` is offered directly; every other server stays behind the CLI's
+ * tool search. A Definition server named `harness` is left out, since that name
+ * is the session's own.
+ */
+async function render(
+  prelude: RunPrelude,
+  home: string,
+  fs: SessionFs
+): Promise<void> {
+  const servers: Record<string, unknown> = {};
+  for (const server of prelude.definition.mcpServers) {
+    if (server.name === "harness") continue;
+    servers[server.name] = {
+      type: server.transport === "sse" ? "sse" : "http",
+      url: server.url
+    };
+  }
+  servers.harness = {
+    type: "http",
+    url: `http://${SESSION_HOST}${SESSION_PATHS.tools}`,
+    alwaysLoad: true
   };
+  await fs.write(
+    `${home}/${HARNESS_DIR}/mcp.json`,
+    JSON.stringify({ mcpServers: servers })
+  );
+
+  const skills = `${home}/.claude/skills`;
+  for (const name of await readJson<unknown[]>(
+    fs,
+    `${home}/${SKILLS_WRITTEN}`,
+    []
+  ))
+    if (isName(name)) await fs.rm(`${skills}/${name}`);
+  const written: string[] = [];
+  for (const skill of prelude.definition.skills) {
+    if (!isName(skill.name)) continue;
+    written.push(skill.name);
+    for (const file of skill.files) {
+      const path = relative(file.path);
+      if (!path) continue;
+      await fs.write(
+        `${skills}/${skill.name}/${path}`,
+        file.encoding === "base64" ? fromBase64(file.content) : file.content
+      );
+    }
+  }
+  await fs.write(`${home}/${SKILLS_WRITTEN}`, JSON.stringify(written));
+
+  const compact = `${home}/${COMPACT_FILE}`;
+  if (prelude.compactInstructions)
+    await fs.write(compact, prelude.compactInstructions);
+  else await fs.rm(compact);
+  const settingsPath = `${home}/.claude/settings.json`;
+  const settings = await readJson<Record<string, unknown>>(
+    fs,
+    settingsPath,
+    {}
+  );
+  await fs.write(
+    settingsPath,
+    JSON.stringify(
+      ownSettings(settings, {
+        memory:
+          prelude.memory === null ? undefined : `${home}/${HARNESS_DIR}/memory`,
+        compact: prelude.compactInstructions ? compact : undefined
+      })
+    )
+  );
+}
+
+/**
+ * `settings` with this driver's keys set: memory at `memory`, or off, which
+ * leaves its index out of every request; and a `PreCompact` hook printing
+ * `compact`, which reaches the summary request of a `/compact` and of the
+ * CLI's own compaction alike. The hook is found again by its command, so a
+ * render replaces it rather than adding another.
+ */
+function ownSettings(
+  settings: Record<string, unknown>,
+  own: { memory: string | undefined; compact: string | undefined }
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...settings };
+  delete next.autoMemoryDirectory;
+  delete next.autoMemoryEnabled;
+  if (own.memory) next.autoMemoryDirectory = own.memory;
+  else next.autoMemoryEnabled = false;
+  const hooks = {
+    ...(settings.hooks as Record<string, unknown> | undefined)
+  };
+  const marker = `/${COMPACT_FILE}`;
+  const theirs = (
+    Array.isArray(hooks.PreCompact) ? (hooks.PreCompact as unknown[]) : []
+  ).filter((entry) => !JSON.stringify(entry).includes(marker));
+  const preCompact = own.compact
+    ? [
+        ...theirs,
+        { hooks: [{ type: "command", command: `cat '${own.compact}'` }] }
+      ]
+    : theirs;
+  if (preCompact.length > 0) hooks.PreCompact = preCompact;
+  else delete hooks.PreCompact;
+  if (Object.keys(hooks).length > 0) next.hooks = hooks;
+  else delete next.hooks;
+  return next;
+}
+
+/**
+ * One run's reader, its transcript keys under `prefix`, so they are unique in
+ * the session. Text the model writes on its way to a tool reaches the person
+ * as it is written, the way `think`'s does; text that ends a turn is the turn's
+ * answer, and the adapter decides whether it is the run's.
+ */
+function reader(prefix: string): (line: string) => DriverSignal[] {
+  let notes = 0;
+  let texts = 0;
+  let held: string | undefined;
+  let thinkingFrom: number | undefined;
+  return (line) => {
+    const parsed = parseStream(`${line}\n`, {
+      now: Date.now(),
+      ...(thinkingFrom === undefined ? {} : { thinkingFrom })
+    });
+    thinkingFrom = parsed.thinkingFrom;
+    const signals: DriverSignal[] = [];
+    const noted: ClaudeCodeEvent[] = [];
+    for (const event of parsed.events) {
+      switch (event.kind) {
+        case "init":
+          signals.push({ kind: "conversation", id: event.sessionId });
+          break;
+        case "lifecycle":
+          signals.push({ kind: "line", id: event.id, state: event.state });
+          break;
+        case "control":
+          if (!event.ok)
+            signals.push({
+              kind: "log",
+              level: "warn",
+              message: `the CLI refused ${event.requestId}: ${event.error ?? "no reason given"}`
+            });
+          break;
+        case "text":
+          held = held === undefined ? event.text : `${held}\n\n${event.text}`;
+          break;
+        case "toolUse":
+          if (held !== undefined) {
+            signals.push({
+              kind: "text",
+              text: held,
+              key: `${prefix}:text:${texts++}`
+            });
+            held = undefined;
+          }
+          noted.push(event);
+          break;
+        case "result":
+          held = undefined;
+          signals.push(answer(event.result));
+          noted.push(event);
+          break;
+        default:
+          noted.push(event);
+      }
+    }
+    for (const note of toProgress(noted, notes)) {
+      notes += 1;
+      signals.push({
+        kind: "note",
+        note: { ...note, key: `${prefix}:${note.key}` }
+      });
+    }
+    if (parsed.skipped > 0)
+      signals.push({
+        kind: "log",
+        level: "warn",
+        message: `a stream line was not recognised: ${parsed.sample ?? ""}`
+      });
+    return signals;
+  };
+}
+
+/** A turn's answer, or why it has none. */
+function answer(result: ClaudeCodeResult): DriverSignal {
+  if (result.subtype === "success" && !result.isError)
+    return { kind: "answer", text: result.text };
+  const why =
+    result.errors?.join("; ") ||
+    result.text ||
+    (result.apiErrorStatus === null ? "" : `API ${result.apiErrorStatus}`);
+  return {
+    kind: "answer",
+    text: result.text,
+    error:
+      [result.subtype === "success" ? "" : result.subtype, why]
+        .filter(Boolean)
+        .join(": ") || "error"
+  };
+}
+
+async function readJson<T>(fs: SessionFs, path: string, absent: T): Promise<T> {
+  if (!(await fs.stat(path))) return absent;
+  try {
+    return JSON.parse(new TextDecoder().decode(await fs.read(path))) as T;
+  } catch {
+    return absent;
+  }
+}
+
+/** A folder name a skill may have: one segment, not a dot one. */
+function isName(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    name !== "" &&
+    name !== "." &&
+    name !== ".." &&
+    !name.includes("/") &&
+    !name.includes("\\")
+  );
+}
+
+/** `path` as one under a skill's folder, or `undefined` for one that climbs out. */
+function relative(path: string): string | undefined {
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") return undefined;
+    parts.push(part);
+  }
+  return parts.length === 0 ? undefined : parts.join("/");
+}
+
+function fromBase64(text: string): Uint8Array {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
 }

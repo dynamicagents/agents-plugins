@@ -1,7 +1,7 @@
 import { tool } from "ai";
 import type { ToolSet } from "ai";
 import { z } from "zod";
-import { SANDBOX_ROOT } from "../sandbox/header.js";
+import { SANDBOX_ROOT } from "../sandbox/workspace.js";
 import { guardPath, walkSkips } from "./paths.js";
 import { renderGrepMatches } from "./render.js";
 import type { ComputerContext } from "./context.js";

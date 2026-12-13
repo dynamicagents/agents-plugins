@@ -1,5 +1,5 @@
 import type { EgressCall, SandboxEgressRule } from "../sandbox/egress.js";
-import { ANTHROPIC_PLACEHOLDER_HOST } from "./harness-wire.js";
+import { ANTHROPIC_PLACEHOLDER_HOST } from "./placeholder.js";
 import {
   readRefusal,
   sharedPool,

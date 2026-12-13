@@ -50,14 +50,12 @@ export default {
       "./computer": ["./sandbox"],
       // Its egress rule and its git are a sandbox's: the contract they meet is `/sandbox`'s.
       "./repo-github": ["./sandbox"],
-      // The image's entrypoint shares the object's constants and run header.
+      // The image's entrypoint shares the object's constants and its session wire.
       "./sandbox/daemon": ["./sandbox"],
-      // On a sandbox: its run header, its egress routes and its RPCs' shapes.
+      // A session sandbox: its object, its harness and its egress rule.
       "./claude-code": ["./sandbox"],
-      // The Claude Code CLI in a sandbox image: this plugin's parser and cards.
-      "./claude-code/daemon": ["./claude-code", "./sandbox"],
-      // A worktree is a sandbox cloned with `/repo-github`'s git, by its branch rule.
-      "./worktrees": ["./repo-github", "./sandbox"]
+      // The Claude Code CLI as a sandbox daemon's driver, with this plugin's parser and cards.
+      "./claude-code/daemon": ["./claude-code", "./sandbox", "./sandbox/daemon"]
     },
 
     /**

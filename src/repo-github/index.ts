@@ -6,7 +6,6 @@ import { cloneTools } from "./tools-clone.js";
 import { prActions, prTools } from "./tools-pr.js";
 import { reviewActions, reviewTools } from "./tools-review.js";
 import { worktreeTools } from "./tools-worktree.js";
-import { worktreesTools } from "./tools-worktrees.js";
 
 /**
  * The URL parsing, re-exported from the one entry point.
@@ -328,15 +327,6 @@ export interface RepoConfig {
     repo: string;
   }) => void;
   /**
-   * The worktrees a host keeps for its sub-agents' work, and the way between
-   * them.
-   *
-   * Set, the plugin offers `repo_worktrees` and `repo_worktree`. A switch moves
-   * the installing agent's own tools, so a host sets this on the parent's
-   * install and never on a sub-agent's. See {@link RepoWorktrees}.
-   */
-  worktrees?: RepoWorktrees;
-  /**
    * The tools this install offers, and with them the lines of context that
    * describe them. Unset, every tool. A selection rather than core's
    * `restrictTools`, which drops a plugin's context whole: an agent that
@@ -359,38 +349,10 @@ export const REPO_TOOL_NAMES = [
   "repo_pr_comment",
   "repo_pr_threads",
   "repo_pr_thread_reply",
-  "repo_pr_checks",
-  "repo_worktrees",
-  "repo_worktree"
+  "repo_pr_checks"
 ] as const;
 
 export type RepoToolName = (typeof REPO_TOOL_NAMES)[number];
-
-/**
- * Checkouts a host keeps apart from the main one — each holding a branch its
- * writing sub-agents committed on — and the switch that points every repo tool
- * at one of them.
- *
- * The host renders every answer: which worktrees exist, where their checkouts
- * sit and what is safe to do in them are its facts, and a sentence is what the
- * model reads. `worktreeSwitch` in `../worktrees/switch.ts` is one.
- */
-export interface RepoWorktrees {
-  /** Every worktree, with its branch and state. */
-  list(): Promise<string>;
-  /**
-   * Point every repo tool — and whatever else the host routes the same way — at
-   * the worktree holding `branch`, or back at the main checkout when it is absent.
-   * Answers what the model now has in front of it.
-   *
-   * The switch holds until the next one. This answer is what the model
-   * remembers, so a host that moves the tools on its own says so where the
-   * model reads it every turn.
-   */
-  use(branch?: string): Promise<string>;
-  /** Give up `branch`'s worktree, and the unpushed work in it. */
-  release(branch: string): Promise<string>;
-}
 
 /** What {@link RepoConfig.afterCheckout} is told about a checkout. */
 export interface RepoCheckout {
@@ -439,12 +401,6 @@ export function repo(config: RepoConfig): AgentPlugin {
       "`repo_pr_view` shows a pull request's state, the reviews that have landed on it and the files it touches",
     has("repo_pr_comment") && "`repo_pr_comment` leaves a comment"
   ].filter((line): line is string => typeof line === "string");
-  const worktrees = config.worktrees && [
-    has("repo_worktrees") &&
-      "`repo_worktrees` lists the worktrees your writing sub-agents committed in — each one's branch, whether a session is still in it, whether its commits are pushed — and releases one you will not keep.",
-    has("repo_worktree") &&
-      "`repo_worktree` points every repo tool and your file reads at the worktree holding a branch, and they stay there until you call it again — with no branch to come back to your own checkout."
-  ];
   const lines = [
     has("repo_clone") &&
       "`repo_clone` checks one out into the workspace. The checkout may already be there from an earlier task, in which case it is fetched and reset for you" +
@@ -487,8 +443,7 @@ export function repo(config: RepoConfig): AgentPlugin {
       !has("repo_pr_threads") &&
       "`repo_pr_thread_reply` answers a review thread and resolves it. Answer every thread: say what you changed and where, or why you did not, and resolve it either way so the record says what happened.",
     has("repo_pr_checks") &&
-      "`repo_pr_checks` says how a pull request's CI stands on its latest commit: what is still running, what failed and where to read why, and what passed.",
-    ...(worktrees || [])
+      "`repo_pr_checks` says how a pull request's CI stands on its latest commit: what is still running, what failed and where to read why, and what passed."
   ].filter((line): line is string => typeof line === "string");
   const rules = [
     has("repo_push") && "Never push to the default branch.",
@@ -518,8 +473,7 @@ export function repo(config: RepoConfig): AgentPlugin {
         ...worktreeTools(repoCtx),
         ...prTools(repoCtx),
         ...reviewTools(repoCtx),
-        ...checkTools(repoCtx),
-        ...(config.worktrees ? worktreesTools(config.worktrees) : {})
+        ...checkTools(repoCtx)
       });
     },
 

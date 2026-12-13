@@ -172,7 +172,26 @@ export type ClaudeCodeEvent =
    * event that says which.
    */
   | { kind: "denied"; tool?: string; reason: string }
-  | { kind: "result"; result: ClaudeCodeResult };
+  | { kind: "result"; result: ClaudeCodeResult }
+  /**
+   * A stdin line that carried a `uuid` moved on: `queued`, `started`, then
+   * `completed` or `cancelled`. A turn's `result` comes before its line's
+   * `completed`, and a line written while a turn ends runs as a turn of its
+   * own, so these, not a `result`, say when everything written was answered.
+   */
+  | { kind: "lifecycle"; id: string; state: LineState }
+  /** The CLI's answer to a `control_request`, such as an interrupt. */
+  | { kind: "control"; requestId: string; ok: boolean; error?: string };
+
+/** Where a stdin line stands, as `command_lifecycle` reports it. */
+export type LineState = "queued" | "started" | "completed" | "cancelled";
+
+const LINE_STATES: ReadonlySet<string> = new Set<LineState>([
+  "queued",
+  "started",
+  "completed",
+  "cancelled"
+]);
 
 export interface ParsedStream {
   events: ClaudeCodeEvent[];
@@ -549,6 +568,34 @@ export function parseStream(buffer: string, clock?: ParseClock): ParsedStream {
         break;
       }
 
+      case "command_lifecycle": {
+        const id = str(event.command_uuid);
+        const state = str(event.state);
+        if (!id || !state || !LINE_STATES.has(state)) {
+          skip(trimmed);
+          break;
+        }
+        events.push({ kind: "lifecycle", id, state: state as LineState });
+        break;
+      }
+
+      case "control_response": {
+        const response = asRecord(event.response);
+        const requestId = str(response?.request_id);
+        if (!response || !requestId) {
+          skip(trimmed);
+          break;
+        }
+        const error = str(response.error);
+        events.push({
+          kind: "control",
+          requestId,
+          ok: response.subtype === "success",
+          ...(error ? { error } : {})
+        });
+        break;
+      }
+
       /**
        * A top-level `type`, not a `system` subtype, so it is handled here and
        * not in the subtype switch above.
@@ -803,13 +850,16 @@ function describe(event: ClaudeCodeEvent): Omit<NoteData, "key"> | undefined {
                 ? ""
                 : ` until ${new Date(event.info.resetsAt * 1000).toISOString()}`)
           };
-    // `init`'s session id is a handle as well as news: the daemon's parser
-    // hands it to the host — see `./daemon/index.ts` — where something can
-    // record it and resume with it.
+    // `init`'s session id is also the conversation a respawned process
+    // resumes, which the driver reads off it (`./daemon/index.ts`).
     case "init":
       return initCard(event);
     case "result":
       return resultCard(event.result);
+    // The session adapter's to read: a run's end, not something it did.
+    case "lifecycle":
+    case "control":
+      return undefined;
   }
 }
 

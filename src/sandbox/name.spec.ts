@@ -3,7 +3,7 @@ import { sandboxName, sandboxRepoOf } from "./name.js";
 
 describe("a sandbox's repository, read back from its name", () => {
   it("is what the name was given, a sentinel included", () => {
-    for (const repo of ["Looping-AI/coding-agents", "<worktree:o/r:3>"])
+    for (const repo of ["Looping-AI/coding-agents", "session:0f"])
       expect(sandboxRepoOf(sandboxName("caller", repo))).toBe(repo);
   });
 

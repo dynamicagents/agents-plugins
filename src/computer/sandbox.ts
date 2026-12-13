@@ -8,7 +8,7 @@ import type {
   GrepOptions
 } from "./client.js";
 import { RUN_DIR } from "../sandbox/constants.js";
-import { SANDBOX_ROOT } from "../sandbox/header.js";
+import { SANDBOX_ROOT } from "../sandbox/workspace.js";
 import { sandboxNameFromRuntime } from "../sandbox/name.js";
 import { routedWorkspace } from "./proxy.js";
 

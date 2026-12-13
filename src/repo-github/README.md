@@ -27,8 +27,7 @@ repo({
 
 Tools: `repo_clone`, `repo_fetch`, `repo_status`, `repo_diff`, `repo_commit`,
 `repo_push`, `repo_open_pr`, `repo_issue_view`, `repo_pr_view`, `repo_pr_comment`,
-`repo_pr_threads`, `repo_pr_thread_reply`, `repo_pr_checks`, and — for a host that
-keeps worktrees, below — `repo_worktrees` and `repo_worktree`.
+`repo_pr_threads`, `repo_pr_thread_reply` and `repo_pr_checks`.
 
 `tools: [...]` offers only the tools named, and the context the model reads names
 only those. An agent that coordinates others' work — reading pull requests, never
@@ -101,20 +100,6 @@ sent again, and the resolve-only call it asks for is a different key.
 `repo_open_pr` stays a tool: it looks for an open pull request on the branch before
 it creates one, so a repeat finds the first. The rest are reads, or git
 operations that are already safe to run twice.
-
-## Worktrees a host keeps
-
-A host whose writing sub-agents each commit in a checkout of their own can hand the
-parent a way between them: `worktrees: { list, use, release }`. The plugin then
-offers `repo_worktrees`, to see each worktree's branch and state and to release
-one, and `repo_worktree`, which asks the host to point every repo tool at the
-worktree holding a branch — or back at the main checkout. The switch holds until
-the next one, and a host that moves the tools on its own says so where the model
-reads it every turn: the model remembers the switch's answer. A switch moves the
-installing agent's own tools, so a host passes `worktrees` to the parent's install
-and never to a sub-agent's. The host renders every answer; this plugin checks a
-branch's shape and passes the sentence through. `worktreeSwitch` in
-[`/worktrees`](../worktrees/) is one, over the worktrees that subpath keeps.
 
 ## Nothing is held for approval
 
@@ -318,8 +303,7 @@ request, and the work looks delivered — the one outcome worse than an error. I
 is measured against every branch on the remote, not the default one, because a
 pull request's base need not be the default: a branch level with `next` is empty
 against `next` and still ahead of `main`. It is checked before a missing branch
-is created, and when the host keeps worktrees the refusal carries its list, which
-is where a writing sub-agent's work is.
+is created.
 
 `repo_push` **switches to** an existing branch and only creates a missing one —
 `checkout -b`, never `-B`. `-B` is create-or-_reset_, so on a branch that already

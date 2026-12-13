@@ -202,32 +202,47 @@ npm run probe:claude-code -- --live        # the real API, on CLAUDE_CODE_OAUTH_
 npm run probe:claude-code -- --keep        # keep the temporary directory
 ```
 
-**What it runs.** It stands in for the sandbox. The CLI is installed into a
-temporary directory, never over the machine's own `claude`, launched with the
-command, stdin and environment the daemon's `claudeCodeDaemonCli` gives a turn, and
-read by that adapter's own parser. Its traffic goes to the placeholder host the
-daemon points it at, over plain HTTP, through a local proxy standing in for the
-harness's interception. Every request then goes through the real `sandboxEgress` and
-`claudeCodeEgress`, leasing from a `credentialHost` pool, and on to a fake
-Anthropic, or with `--live` to the real API. A session is run once and resumed; a
-planning run — a named schema under `plan`, as a run header asks — is then forked
-under the default mode, the way a plan is carried out, so every flag the daemon
-passes is exercised — then asked to resume a conversation that does not exist,
-which is the one run that must make no model call. Its client's own startup
-requests are expected; `/v1/messages` is what it must not reach.
+**What it runs.** It stands in for a session sandbox. The CLI is installed into a
+temporary directory, never over the machine's own `claude`, and run by the real
+`sessionAdapter` and `claudeCodeDriver`, as an image's daemon runs them: one
+long-lived process per session, with the run's Definition rendered into the session's
+home and read by the driver's own parser. A stand-in for the session host serves the
+prelude, takes the memory writes and answers the session's tools. The CLI's traffic
+goes to the placeholder hosts over plain HTTP, through a local proxy standing in for
+the platform's interception, so every request to Anthropic goes through the real
+`sandboxEgress` and `claudeCodeEgress`, leasing from a `credentialHost` pool, and on
+to a fake Anthropic, or with `--live` to the real API.
+
+Offline, one session runs: a plain run; an input steered in while a tool runs; one
+sent while the answer streams; an abort with an input queued behind it; a new
+Definition version, which respawns the CLI on the same conversation; and `/compact`.
+The session then opens again on an empty disk from what the adapter kept, as in a new
+container, and resumes; and a session whose conversation is gone must make no model
+call. `--live` runs the plain run, the new version, the new container and the missing
+conversation, since the rest is scripted by the fake. Its client's own startup
+requests are expected; `/v1/messages` is what the missing conversation must not reach.
 
 **It fails when:**
 
-- the CLI does not exit 0 on a run meant to succeed;
 - a `stream-json` line does not parse;
-- a result's reply, structured answer or token counts do not read back. The fake
-  reports a distinct count for each field, because the parser reads a renamed field
-  as zero rather than failing;
-- the resumed session is not the same session, or the forked one is not a new one;
-- the planning run does not start in `plan`, or its structured answer does not come
-  back through it;
-- a resume of an unknown session does not report itself on a `result` line with
-  `errors`, or spends a model call doing it;
+- a run does not end `done` with the fake's reply, or ends before every line it wrote
+  is `completed` or `cancelled`;
+- a result's usage, turns, duration or cost do not read back. The fake reports a
+  distinct count for each field, because the parser reads a renamed field as zero
+  rather than failing;
+- the session's own tools are searched for rather than offered, or the soul or memory
+  is not sent;
+- an input sent while a tool runs is not folded into that turn, or one sent while the
+  answer streams does not run as a turn of its own inside the same run;
+- an abort does not end the turn, cancel the input queued behind it and leave the CLI
+  running;
+- a new Definition version does not respawn the CLI with `--resume` on the same
+  conversation and send the new soul;
+- `/compact` does not run on the same process with the instructions the `PreCompact`
+  hook prints;
+- a new container does not restore the conversation and resume it;
+- a resume of a conversation that is gone does not end the run saying why, or spends a
+  model call doing it;
 - a request reaches Anthropic without the real credential, or with the placeholder or
   an `x-api-key` still on it.
 
@@ -261,8 +276,8 @@ depends on the account it ran on.
 If the probe fails, the pin stays where it is and the round says which check failed.
 
 **What it cannot see** is the container itself: the agent user, the platform's
-interception of the placeholder host, and rotating to another credential after a
-real `429`. A deployment's smoke test covers those after it ships.
+interception of the placeholder hosts, the daemon's own `fetch` to the session host,
+and rotating to another credential after a real `429`. A deployment's smoke test covers those after it ships.
 
 It needs `npm` on the PATH, and no credential unless `--live`. It imports the package
 from `dist/`, so the npm script builds first.

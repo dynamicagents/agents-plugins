@@ -1,4 +1,4 @@
-import { SANDBOX_ROOT } from "../sandbox/header.js";
+import { SANDBOX_ROOT } from "../sandbox/workspace.js";
 import type { RepoGit, RepoGitResult } from "./index.js";
 
 /**

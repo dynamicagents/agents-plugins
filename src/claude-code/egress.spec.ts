@@ -6,7 +6,7 @@ import {
   credentialHost,
   type CredentialLease
 } from "./egress.js";
-import { ANTHROPIC_PLACEHOLDER_HOST } from "./harness-wire.js";
+import { ANTHROPIC_PLACEHOLDER_HOST } from "./placeholder.js";
 import { CREDENTIAL_PLACEHOLDER } from "./placeholder.js";
 
 /**
