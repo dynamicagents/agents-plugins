@@ -87,7 +87,7 @@
     "@cloudflare/computer": "^0.8.0",
     "@cloudflare/sandbox": "^1.0.1",
     "@cloudflare/think": ">=0.23.0 <0.24.0",
-    "@dynamicagents/agents-core": ">=0.25.0 <0.26.0",
+    "@dynamicagents/agents-core": ">=0.25.1 <0.26.0",
     "agents": ">=0.33.0 <0.34.0",
     "ai": "^7.0.88",
     "just-bash": "^3.0.1",
@@ -103,7 +103,7 @@
     "@cloudflare/sandbox": "^1.0.1",
     "@cloudflare/think": "^0.23.0",
     "@cloudflare/vitest-plugin": "^1.4.4",
-    "@dynamicagents/agents-core": "git+https://github.com/dynamicagents/agents-core.git#main",
+    "@dynamicagents/agents-core": "^0.25.1",
     "@dynamicagents/devkit": "^0.1.0",
     "@types/node": "^26.5.1",
     "agents": "^0.33.0",
@@ -131,7 +131,6 @@
     "sharp": false,
     "workerd": false,
     "core-js-pure": false,
-    "@mongodb-js/zstd": false,
-    "github:dynamicagents/agents-core": true
+    "@mongodb-js/zstd": false
   }
 }
