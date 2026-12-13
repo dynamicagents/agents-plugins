@@ -22,9 +22,9 @@ is to run the sanctioned client, which is what this plugin makes delegable.
 Claude Code brings its own tools, its own loop and its own context management, so
 there is nothing for an agent loop to drive. A step agent hands it the whole
 conversation instead: its `harness()` returns `claudeCodeHarness(...)`, and each
-context's session is a `ClaudeCodeSession` sandbox, named for the identity and the
-context (`sessionSandboxName`), whose container runs one CLI process for as long
-as the container lives.
+context's session is a `ClaudeCodeSession` sandbox, named for the step agent, its
+binding and name, and the context (`sessionSandboxName`), whose container runs one
+CLI process for as long as the container lives.
 
 What the session adds over the CLI is core's: the runs, their events and the push
 to the step agent are `SessionRuns` and `SessionEventOutbox` from
@@ -45,8 +45,8 @@ the next run. One that does not wind down within a grace period is killed, and
 the next run resumes its conversation.
 
 **The Definition is rendered around every run.** Before a run the daemon reads its
-prelude from the sandbox, which reads the identity: the soul goes on the command
-line, the skills under the home's `.claude/skills`, the MCP servers into the
+prelude from the sandbox, which reads the identity: the soul into a file the CLI
+appends to its system prompt, the skills under the home's `.claude/skills`, the MCP servers into the
 config the CLI is launched with, and memory into the directory its settings name.
 After it, memory the CLI changed goes back to the identity, each write based on
 the version it was made from. A new Definition version respawns the CLI on the
@@ -212,7 +212,8 @@ class Coder extends StepAgent<Env> {
   protected harness() {
     return claudeCodeHarness({
       namespace: this.env.CODER_SESSION,
-      identity: this.name
+      // The binding the workflow names this agent by, and its name.
+      identity: { binding: "CODER", name: this.name }
     });
   }
 }
@@ -232,7 +233,9 @@ serveSandboxDaemon({
 `idleCompactMs` compacts a conversation that has sat idle that long after a run,
 with `compactInstructions` saying what to keep; the same instructions shape the
 CLI's own compaction, through a `PreCompact` hook. Without it a conversation is
-compacted only when the CLI decides to, or when the step agent asks.
+compacted only when the CLI decides to, or when the step agent asks. A `/compact`
+a person sends is a run like any other; only the session's own compaction stays
+out of the runs.
 
 ## How a session survives
 

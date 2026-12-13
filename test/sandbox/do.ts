@@ -39,10 +39,10 @@ export const { freshStub: freshGitSandbox } = makeDoHelpers<TestSandboxGitDO>(
 export async function freshSession(label: string) {
   const identityName = `identity:${label}:${crypto.randomUUID()}`;
   const contextId = `context:${crypto.randomUUID()}`;
-  const name = await sessionSandboxName(identityName, contextId);
+  const reportTo = { binding: "TEST_IDENTITY", name: identityName };
+  const name = await sessionSandboxName(reportTo, contextId);
   const stub = bindings.TEST_SESSION.getByName(name);
   const identity = await getAgentByName(bindings.TEST_IDENTITY, identityName);
-  const reportTo = { binding: "TEST_IDENTITY", name: identityName };
   return {
     stub,
     identity,

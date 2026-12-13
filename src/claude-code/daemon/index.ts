@@ -135,8 +135,9 @@ function argv(
   if (options.model) args.push("--model", options.model);
   if (options.effort) args.push("--effort", options.effort);
   if (resume) args.push("--resume", resume);
+  // A file, not the text: one argument is capped at 128 KiB, and holds no NUL.
   if (prelude.definition.soul)
-    args.push("--append-system-prompt", prelude.definition.soul);
+    args.push("--append-system-prompt-file", `${home}/${SOUL_FILE}`);
   args.push("--mcp-config", `${home}/${HARNESS_DIR}/mcp.json`);
   return args;
 }
@@ -185,6 +186,8 @@ function sessionEnv(options: ClaudeCodeDriverOptions): Record<string, string> {
   };
 }
 
+/** The soul, which the CLI appends to its system prompt. */
+const SOUL_FILE = `${HARNESS_DIR}/soul.md`;
 /** Which skill folders the last render wrote, so a skill the Definition dropped goes too. */
 const SKILLS_WRITTEN = `${HARNESS_DIR}/skills.json`;
 /** What the `PreCompact` hook prints: the deployment's instructions for a compaction. */
@@ -244,6 +247,10 @@ async function render(
     }
   }
   await fs.write(`${home}/${SKILLS_WRITTEN}`, JSON.stringify(written));
+
+  const soul = `${home}/${SOUL_FILE}`;
+  if (prelude.definition.soul) await fs.write(soul, prelude.definition.soul);
+  else await fs.rm(soul);
 
   const compact = `${home}/${COMPACT_FILE}`;
   if (prelude.compactInstructions)
@@ -380,8 +387,11 @@ function reader(prefix: string): (line: string) => DriverSignal[] {
 
 /** A turn's answer, or why it has none. */
 function answer(result: ClaudeCodeResult): DriverSignal {
+  const lines = result.userMessageUuids
+    ? { lines: result.userMessageUuids }
+    : {};
   if (result.subtype === "success" && !result.isError)
-    return { kind: "answer", text: result.text };
+    return { kind: "answer", text: result.text, ...lines };
   const why =
     result.errors?.join("; ") ||
     result.text ||
@@ -389,6 +399,7 @@ function answer(result: ClaudeCodeResult): DriverSignal {
   return {
     kind: "answer",
     text: result.text,
+    ...lines,
     error:
       [result.subtype === "success" ? "" : result.subtype, why]
         .filter(Boolean)

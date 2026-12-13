@@ -78,6 +78,11 @@ export interface ClaudeCodeResult {
    * resumable" is reporting the one thing it was handed to say.
    */
   errors?: string[];
+  /**
+   * The stdin lines the turn answered, by the `uuid` each was written with.
+   * Absent when the CLI names none, as on a refused resume.
+   */
+  userMessageUuids?: string[];
 }
 
 /**
@@ -712,6 +717,9 @@ function readResult(event: Record<string, unknown>): ClaudeCodeResult {
   const sessionId = str(event.session_id);
   const spawned = stats ? num(stats.spawned) : undefined;
   const errors = readErrors(event.errors);
+  const uuids = Array.isArray(event.user_message_uuids)
+    ? event.user_message_uuids.filter((u): u is string => typeof u === "string")
+    : undefined;
 
   return {
     subtype: str(event.subtype) ?? "unknown",
@@ -726,6 +734,7 @@ function readResult(event: Record<string, unknown>): ClaudeCodeResult {
     ...(spawned === undefined ? {} : { subagentsSpawned: spawned }),
     permissionDenials: denials,
     ...(errors.length > 0 ? { errors } : {}),
+    ...(uuids ? { userMessageUuids: uuids } : {}),
     ...(event.structured_output === undefined ||
     event.structured_output === null
       ? {}

@@ -29,7 +29,9 @@ export abstract class ClaudeCodeSession<Env extends object = Cloudflare.Env>
   /** The deployment's `claude setup-token` credentials, read when one is leased. */
   protected abstract claudeCredentials(): readonly string[];
 
+  /** Admits the run's credential: an override calls `super.beforeRun()`. */
   protected override async beforeRun(): Promise<void> {
+    await super.beforeRun();
     await this.#pool.admit();
   }
 

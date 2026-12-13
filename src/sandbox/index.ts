@@ -26,6 +26,7 @@ export {
 export { sessionEgress, type SessionToolServer } from "./session/egress.js";
 export {
   COMPACT_INPUT,
+  COMPACT_OPERATION_PREFIX,
   CONTROL_SESSION,
   CONTROL_WAKE,
   EGRESS_READY,

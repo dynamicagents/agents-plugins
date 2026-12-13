@@ -53,8 +53,8 @@ describe("the launch", () => {
       "high",
       "--resume",
       "sess-1",
-      "--append-system-prompt",
-      "be brief",
+      "--append-system-prompt-file",
+      `${HOME}/.harness/soul.md`,
       "--mcp-config",
       `${HOME}/.harness/mcp.json`
     ]);
@@ -66,7 +66,7 @@ describe("the launch", () => {
       prelude: prelude({ definition: { ...TEST_DEFINITION, soul: "" } })
     });
     expect(argv).not.toContain("--resume");
-    expect(argv).not.toContain("--append-system-prompt");
+    expect(argv).not.toContain("--append-system-prompt-file");
     expect(argv).not.toContain("--model");
   });
 
@@ -244,6 +244,26 @@ describe("the home it renders", () => {
     });
     expect(fs.text(`${HOME}/.harness/compact.md`)).toBeNull();
   });
+
+  it("writes the soul to the file the CLI reads it from, and removes it when there is none", async () => {
+    const fs = new MemoryFs();
+    const driver = claudeCodeDriver();
+    // Past one argument's 128 KiB, which argv could not carry.
+    const soul = `be brief${"\n.".repeat(70_000)}`;
+    await driver.render(
+      prelude({ definition: { ...TEST_DEFINITION, soul } }),
+      HOME,
+      fs
+    );
+    expect(fs.text(`${HOME}/.harness/soul.md`)).toBe(soul);
+
+    await driver.render(
+      prelude({ definition: { ...TEST_DEFINITION, soul: "" } }),
+      HOME,
+      fs
+    );
+    expect(fs.text(`${HOME}/.harness/soul.md`)).toBeNull();
+  });
 });
 
 describe("the reader", () => {
@@ -263,13 +283,19 @@ describe("the reader", () => {
           content: [{ type: "text", text: "done" }]
         }
       },
-      { type: "result", subtype: "success", is_error: false, result: "done" },
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        result: "done",
+        user_message_uuids: ["u-1"]
+      },
       { type: "command_lifecycle", command_uuid: "u-1", state: "completed" }
     ]);
     expect(signals.filter((s) => s.kind !== "note")).toEqual([
       { kind: "line", id: "u-1", state: "started" },
       { kind: "conversation", id: "sess-1" },
-      { kind: "answer", text: "done" },
+      { kind: "answer", text: "done", lines: ["u-1"] },
       { kind: "line", id: "u-1", state: "completed" }
     ]);
   });

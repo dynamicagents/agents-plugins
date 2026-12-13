@@ -13,7 +13,11 @@ import type {
   MemoryWriteResult
 } from "@dynamicagents/agents-core";
 import type { NoteData } from "@dynamicagents/agents-core/subagent";
-import { COMPACT_INPUT, SESSION_HOST, SESSION_PATHS } from "../constants.js";
+import {
+  COMPACT_OPERATION_PREFIX,
+  SESSION_HOST,
+  SESSION_PATHS
+} from "../constants.js";
 import {
   encodeSessionEvent,
   type RunPrelude,
@@ -101,8 +105,11 @@ export type DriverSignal =
   | { kind: "conversation"; id: string }
   /** A line the adapter wrote moved on. */
   | { kind: "line"; id: string; state: LineState }
-  /** A turn answered. `error` when it ended without an answer. */
-  | { kind: "answer"; text: string; error?: string }
+  /**
+   * A turn answered. `error` when it ended without an answer; `lines`, the
+   * lines it answered, when the CLI names them.
+   */
+  | { kind: "answer"; text: string; error?: string; lines?: readonly string[] }
   /** Something the model said on its way to a tool, for the person, once per `key`. */
   | { kind: "text"; text: string; key: string }
   /** An entry of the run's transcript. */
@@ -156,7 +163,8 @@ export interface SessionAdapterOptions {
 }
 
 /** What the adapter keeps of a session between containers, beside its files. */
-type StateEntry = { kind: "state"; values: { conversation?: string } };
+/** `conversation: null` once the CLI refused to resume the one held. */
+type StateEntry = { kind: "state"; values: { conversation?: string | null } };
 
 const ABORT_GRACE_MS = 10_000;
 const SYNC_INTERVAL_MS = 5_000;
@@ -234,21 +242,28 @@ class Run {
   }
 }
 
+interface LiveProcess {
+  handle: SessionProcess;
+  version: string;
+  prelude: RunPrelude;
+  exited: Promise<void>;
+  /** The conversation it was started to resume, if any. */
+  resume: string | undefined;
+  /** Whether it named its conversation, which a refused resume never does. */
+  named: boolean;
+}
+
 class LiveSession implements AdapterSession {
   readonly #options: SessionAdapterOptions;
   readonly #context: AdapterContext;
   readonly #home: string;
   readonly #mirror: FileMirror;
   #conversation: string | undefined;
-  #process:
-    | {
-        handle: SessionProcess;
-        version: string;
-        prelude: RunPrelude;
-        exited: Promise<void>;
-      }
-    | undefined;
+  #process: LiveProcess | undefined;
   #run: Run | undefined;
+  /** The conversation the sandbox holds: persisted after the files it names. */
+  #kept: string | undefined;
+  #closed = false;
   #syncing: Promise<void> = Promise.resolve();
 
   constructor(
@@ -263,17 +278,18 @@ class LiveSession implements AdapterSession {
     this.#mirror = mirror;
     for (const entry of context.restore) {
       const state = entry as StateEntry;
-      if (
-        state?.kind === "state" &&
-        typeof state.values?.conversation === "string"
-      )
-        this.#conversation = state.values.conversation;
+      if (state?.kind !== "state") continue;
+      const conversation = state.values?.conversation;
+      if (typeof conversation === "string") this.#conversation = conversation;
+      else if (conversation === null) this.#conversation = undefined;
     }
+    this.#kept = this.#conversation;
   }
 
   async run(turn: AdapterTurn): Promise<ContainerOutcome> {
     const text = inputText(turn.input);
-    const compaction = text.trim() === COMPACT_INPUT;
+    // Known by its operation, never by its text: a person's `/compact` is a run.
+    const compaction = turn.operationId.startsWith(COMPACT_OPERATION_PREFIX);
     // Open before the prelude is read, so an input steered meanwhile is held
     // for this run rather than queued behind it.
     const run = new Run(
@@ -295,7 +311,9 @@ class LiveSession implements AdapterSession {
           ? this.#process.prelude
           : await this.#pull();
       if (!compaction || !this.#process) await this.#render(prelude);
-      if (this.#process?.version !== prelude.version)
+      if (this.#closed)
+        run.end({ status: "unanswered", reason: "the session closed" });
+      if (run.open && this.#process?.version !== prelude.version)
         await this.#spawn(prelude);
       if (turn.signal.aborted) abort();
       if (run.open && !run.aborting) {
@@ -314,7 +332,8 @@ class LiveSession implements AdapterSession {
       clearInterval(sync);
       turn.signal.removeEventListener("abort", abort);
       if (this.#run === run) this.#run = undefined;
-      await this.#sync();
+      // A closed session already kept its state, and is not the log's to add to.
+      if (!this.#closed) await this.#sync();
     }
   }
 
@@ -333,6 +352,7 @@ class LiveSession implements AdapterSession {
   }
 
   async close(): Promise<void> {
+    this.#closed = true;
     const process = this.#process;
     this.#process = undefined;
     process?.handle.kill();
@@ -453,58 +473,75 @@ class LiveSession implements AdapterSession {
       await this.#sync();
     }
     const driver = this.#options.driver;
+    const resume = this.#conversation;
     const command = driver.command({
       home: this.#home,
       prelude,
-      ...(this.#conversation ? { resume: this.#conversation } : {})
+      ...(resume ? { resume } : {})
     });
     let exited!: () => void;
-    const process = {
+    const process: LiveProcess = {
       version: prelude.version,
       prelude,
       exited: new Promise<void>((resolve) => (exited = resolve)),
-      handle: undefined as unknown as SessionProcess
+      handle: undefined as unknown as SessionProcess,
+      resume,
+      named: false
     };
     process.handle = this.#options.spawn(
       { ...command, home: this.#home },
       {
-        line: (text) => this.#line(text),
-        exit: (code, stderr) => {
-          // A process this session already let go of, for a respawn or a
-          // close, ends nothing: the run open now is the next process's.
-          const current = this.#process === process;
-          if (current) this.#process = undefined;
-          exited();
-          const run = this.#run;
-          if (current && run?.open)
-            run.end(
-              run.aborting
-                ? { status: "unanswered", reason: "aborted" }
-                : {
-                    status: "unanswered",
-                    reason: `the CLI exited${code === null ? "" : ` ${code}`} mid-run: ${stderr.trim().slice(-2_000) || "no output on stderr"}`
-                  }
-            );
-        }
+        line: (text) => this.#line(text, process),
+        exit: (code, stderr) => this.#exited(process, code, stderr, exited)
       }
     );
     this.#process = process;
   }
 
-  #line(text: string): void {
+  #exited(
+    process: LiveProcess,
+    code: number | null,
+    stderr: string,
+    exited: () => void
+  ): void {
+    // A process this session already let go of, for a respawn or a close,
+    // ends nothing: the run open now is the next process's.
+    const current = this.#process === process;
+    if (current) this.#process = undefined;
+    exited();
+    const run = this.#run;
+    // A run that has written nothing yet starts a process of its own.
+    if (!current || !run?.open || run.lines.size === 0) return;
+    if (run.aborting) {
+      run.end({ status: "unanswered", reason: "aborted" });
+      return;
+    }
+    const why = stderr.trim().slice(-2_000) || "no output on stderr";
+    // Refused before it named a conversation, with an answer saying so: the
+    // conversation is gone, and holding on to it would refuse every run.
+    if (process.resume !== undefined && !process.named && run.answer?.error) {
+      if (this.#conversation === process.resume) this.#conversation = undefined;
+      run.end({
+        status: "unanswered",
+        reason: `the CLI could not resume its conversation, so the next run starts a new one: ${run.answer.error}`
+      });
+      return;
+    }
+    run.end({
+      status: "unanswered",
+      reason: `the CLI exited${code === null ? "" : ` ${code}`} mid-run: ${why}`
+    });
+  }
+
+  #line(text: string, process: LiveProcess): void {
     const run = this.#run;
     if (!run) return;
     for (const signal of run.read(text)) {
       switch (signal.kind) {
         case "conversation":
-          if (signal.id !== this.#conversation) {
-            this.#conversation = signal.id;
-            const entry: StateEntry = {
-              kind: "state",
-              values: { conversation: signal.id }
-            };
-            this.#context.persist([entry as unknown as JsonValue]);
-          }
+          process.named = true;
+          // Kept at the next sync, after the files it names.
+          this.#conversation = signal.id;
           break;
         case "line": {
           if (!run.lines.has(signal.id)) break;
@@ -522,6 +559,15 @@ class LiveSession implements AdapterSession {
           break;
         }
         case "answer":
+          // A turn the CLI started itself, from a wakeup or a background task:
+          // its result answers none of this run's lines.
+          if (signal.lines && !signal.lines.some((id) => run.lines.has(id))) {
+            this.#context.log(
+              "info",
+              "a turn the CLI started itself ended; it is not the run's answer"
+            );
+            break;
+          }
           run.answer = {
             text: signal.text,
             ...(signal.error ? { error: signal.error } : {})
@@ -566,7 +612,17 @@ class LiveSession implements AdapterSession {
     this.#syncing = this.#syncing.then(async () => {
       try {
         const entries = await this.#mirror.collect();
+        // After the files: a restore never holds a conversation without them.
+        const conversation = this.#conversation;
+        if (conversation !== this.#kept) {
+          const state: StateEntry = {
+            kind: "state",
+            values: { conversation: conversation ?? null }
+          };
+          entries.push(state as unknown as JsonValue);
+        }
         if (entries.length > 0) this.#context.persist(entries);
+        this.#kept = conversation;
       } catch (err) {
         this.#context.log("warn", `state not kept: ${String(err)}`);
       }
@@ -638,13 +694,17 @@ class FileMirror {
       if (seen && seen.size === stat.size && seen.mtimeMs === stat.mtimeMs)
         continue;
       const bytes = await this.fs.read(file);
+      // Equal counts: a write between the stat and the read last time left
+      // the time behind the bytes already kept.
       const appended =
         seen !== undefined &&
-        bytes.length > seen.size &&
+        bytes.length >= seen.size &&
         (await sha256(bytes.subarray(0, seen.size))) === seen.digest;
       const from = appended ? seen.size : 0;
       const path = file.slice(this.home.length + 1);
-      for (let at = from; at < Math.max(bytes.length, 1); at += PIECE_BYTES) {
+      if (bytes.length === 0 && !appended)
+        entries.push({ kind: "file", path, offset: 0, data: "" });
+      for (let at = from; at < bytes.length; at += PIECE_BYTES) {
         entries.push({
           kind: "file",
           path,
@@ -655,7 +715,10 @@ class FileMirror {
       this.#seen.set(file, {
         size: bytes.length,
         mtimeMs: stat.mtimeMs,
-        digest: await sha256(bytes)
+        digest:
+          appended && bytes.length === seen.size
+            ? seen.digest
+            : await sha256(bytes)
       });
     }
     const present = new Set(files);

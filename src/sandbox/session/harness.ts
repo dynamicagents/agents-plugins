@@ -1,6 +1,7 @@
 import type {
   AskReceipt,
   Harness,
+  HarnessAddress,
   HarnessAsk,
   HarnessEvent,
   HarnessInput,
@@ -29,8 +30,11 @@ export interface SessionStub {
 export interface SandboxHarnessOptions {
   /** The binding of the deployment's `HarnessSessionObject` subclass. */
   namespace: DurableObjectNamespace;
-  /** The identity's name: the step agent's own, which is its sessions' `reportTo`. */
-  identity: string;
+  /**
+   * The identity's address: the step agent's binding and name, which is its
+   * sessions' `reportTo`.
+   */
+  identity: HarnessAddress;
 }
 
 /**

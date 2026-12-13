@@ -58,11 +58,13 @@ const SESSION_PREFIX = "session:";
 /**
  * The Durable Object name of an identity's session for one context: a
  * {@link sandboxName} whose repository half is a sentinel no clone can be
- * named, `session:` and the context's SHA-256. Hashed, because a context id is
- * the caller's string, and a name is read back in logs and URLs.
+ * named, `session:`, the identity's binding, and the context's SHA-256.
+ * Hashed, because a context id is the caller's string, and a name is read back
+ * in logs and URLs. The binding, because core names every step agent of one
+ * caller alike, and two agent classes may share one session namespace.
  */
 export async function sessionSandboxName(
-  identity: string,
+  identity: { binding: string; name: string },
   contextId: string
 ): Promise<string> {
   const digest = await crypto.subtle.digest(
@@ -72,5 +74,8 @@ export async function sessionSandboxName(
   const hex = [...new Uint8Array(digest)]
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-  return sandboxName(identity, `${SESSION_PREFIX}${hex}`);
+  return sandboxName(
+    identity.name,
+    `${SESSION_PREFIX}${identity.binding}:${hex}`
+  );
 }

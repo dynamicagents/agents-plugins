@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { runInDurableObject } from "cloudflare:test";
 import type { HarnessEvent } from "@dynamicagents/agents-core";
 import type { LifecycleJob } from "@dynamicagents/agents-core/alarm";
+import type { SessionRuns } from "@dynamicagents/agents-core/harness";
 import { eventually, freshSession } from "../../../test/sandbox/do.js";
 import type { CliRecord } from "../../../test/sandbox/fake-claude.js";
 import { TEST_DEFINITION } from "../../../test/sandbox/definition.js";
@@ -59,6 +60,29 @@ const due = (fn: string) => ({
   job: { id: fn, fn } as LifecycleJob,
   attempt: 1
 });
+
+/** The ledger of the object `instance` is, which the backstop specs cut short. */
+const ledger = (instance: unknown) => (instance as { runs: SessionRuns }).runs;
+
+/** An entry the adapter kept: a file's piece, a removal, or its own state. */
+interface Kept {
+  kind: string;
+  path?: string;
+  offset?: number;
+  data?: string;
+  values?: { conversation?: string | null };
+}
+
+const kept = async (session: Session) => (await session.stub.kept()) as Kept[];
+
+/** The conversation's file, under the home, as the adapter keeps it. */
+async function conversationFile(session: Session): Promise<string> {
+  const home = (await cli(session)).spawns[0]!.home;
+  const [file] = await session.stub.diskFiles(
+    `${home}/.claude/projects/-workspace`
+  );
+  return file!.slice(home.length + 1);
+}
 
 /** The object's own jobs, from the queue's table. */
 const jobs = (state: DurableObjectState) =>
@@ -138,6 +162,20 @@ describe("steering", () => {
     ]);
   });
 
+  it("does not take a turn the CLI started on its own for the run's answer", async () => {
+    const session = await freshSession("woken");
+    await session.submit("woken", "op-1");
+    expect(said(await ended(session))).toEqual([
+      { type: "run-start", operations: ["op-1"] },
+      {
+        type: "run-end",
+        operations: ["op-1"],
+        withdrawn: [],
+        outcome: { status: "done", text: "answer: woken" }
+      }
+    ]);
+  });
+
   it("runs an input sent after a run ended as the next run, on the same process", async () => {
     const session = await freshSession("next");
     await session.submit("first", "op-1");
@@ -201,6 +239,18 @@ describe("aborting", () => {
     expect(record.exits).toEqual([]);
   });
 
+  it("marks a use, so an idle stop waits for the CLI to wind down", async () => {
+    const session = await freshSession("abort-use");
+    await session.submit("tool t3", "op-1");
+    await held(session, "t3");
+    const before = (await session.stub.stored("sandbox:last-used")) as number;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await session.stub.abort("op-1");
+    expect(await session.stub.stored("sandbox:last-used")).toBeGreaterThan(
+      before
+    );
+  });
+
   it("refuses an input whose abort came first", async () => {
     const session = await freshSession("abort-first");
     await session.submit("first", "op-1");
@@ -260,8 +310,7 @@ describe("the Definition and memory", () => {
       expect.arrayContaining([
         "--system-prompt-snapshot",
         "off",
-        "--append-system-prompt",
-        "be brief",
+        "--append-system-prompt-file",
         "--mcp-config"
       ])
     );
@@ -353,6 +402,25 @@ describe("the Definition and memory", () => {
     ]);
   });
 
+  it("runs a person's /compact as any run, on the Definition it pulls", async () => {
+    const session = await freshSession("person-compact");
+    await session.submit("first", "op-1");
+    await ended(session);
+    await session.identity.configure({
+      version: "v2",
+      definition: { ...TEST_DEFINITION, soul: "be thorough" }
+    });
+    await session.submit("/compact", "op-2");
+    expect(outcomes(await ended(session, 2)).at(-1)).toEqual({
+      status: "done",
+      text: ""
+    });
+    const record = await cli(session);
+    expect(record.compactions).toEqual([{ instructions: "keep the plan" }]);
+    expect(record.spawns).toHaveLength(2);
+    expect(record.spawns[1]!.argv).toContain("--resume");
+  });
+
   it("turns memory off in the CLI's settings when the agent keeps none, and commits nothing", async () => {
     const session = await freshSession("memory-off");
     await session.identity.configure({ memory: null });
@@ -399,6 +467,88 @@ describe("a new container", () => {
     expect(record.turns[1]).toMatchObject({ lines: ["second"], history: 2 });
   });
 
+  it("starts a new conversation once the CLI cannot resume the one kept, and says why", async () => {
+    const session = await freshSession("unresumable");
+    await session.submit("lose", "op-1");
+    await ended(session);
+    await session.stub.crash();
+    await session.submit("second", "op-2");
+    expect(said(await ended(session, 2)).at(-1)).toMatchObject({
+      outcome: {
+        status: "unanswered",
+        reason: expect.stringMatching(
+          /^the CLI could not resume its conversation, so the next run starts a new one: error_during_execution: No conversation found/
+        )
+      }
+    });
+
+    // Forgotten in what the sandbox keeps too, so a new container starts fresh.
+    await session.stub.crash();
+    await session.submit("third", "op-3");
+    expect(said(await ended(session, 3)).at(-1)).toMatchObject({
+      outcome: { status: "done", text: "answer: third" }
+    });
+    const record = await cli(session);
+    expect(record.spawns).toHaveLength(3);
+    expect(record.spawns[1]!.argv).toContain("--resume");
+    expect(record.spawns[2]!.argv).not.toContain("--resume");
+  });
+
+  it("keeps a conversation only after the file that holds it", async () => {
+    const session = await freshSession("kept-order");
+    await session.submit("first", "op-1");
+    await ended(session);
+    const entries = await kept(session);
+    const state = entries.findIndex((e) => e.kind === "state");
+    const id = entries[state]!.values!.conversation;
+    const file = entries.findIndex(
+      (e) =>
+        e.kind === "file" &&
+        e.path === `.claude/projects/-workspace/${id}.jsonl`
+    );
+    expect(file).toBeGreaterThanOrEqual(0);
+    expect(file).toBeLessThan(state);
+  });
+
+  it("ships what a file gained while it was read, and never the whole file again", async () => {
+    const session = await freshSession("mirror-race");
+    await session.submit("first", "op-1");
+    await ended(session);
+    const path = await conversationFile(session);
+    // The CLI writes between the mirror's look at the file and its read.
+    await session.stub.growNextRead(path, `${JSON.stringify({ type: "x" })}\n`);
+    await session.submit("second", "op-2");
+    await ended(session, 2);
+    // A compaction leaves the file as it was: the mirror's next look sees
+    // only its time, which the late write moved.
+    await runInDurableObject(session.stub, (instance) =>
+      instance.onJob(due("session:compact"))
+    );
+    await eventually(
+      () => cli(session),
+      (record) => record.compactions.length > 0
+    );
+    await session.submit("third", "op-3");
+    await ended(session, 3);
+
+    const pieces = (await kept(session)).filter(
+      (e) => e.kind === "file" && e.path === path
+    );
+    expect(pieces.filter((e) => e.offset === 0)).toHaveLength(1);
+    let rebuilt = new Uint8Array();
+    for (const piece of pieces) {
+      const data = Uint8Array.from(atob(piece.data!), (c) => c.charCodeAt(0));
+      const next = new Uint8Array(piece.offset! + data.length);
+      next.set(rebuilt.subarray(0, piece.offset!));
+      next.set(data, piece.offset!);
+      rebuilt = next;
+    }
+    const home = (await cli(session)).spawns[0]!.home;
+    expect(new TextDecoder().decode(rebuilt)).toBe(
+      await session.stub.diskFile(`${home}/${path}`)
+    );
+  });
+
   it("restores a rewritten state file whole, and not one the CLI removed", async () => {
     const session = await freshSession("rewrite");
     const inputs = [
@@ -423,6 +573,40 @@ describe("a new container", () => {
     expect(
       await session.stub.diskFiles(`${home}/.claude/projects`)
     ).not.toContain(`${home}/.claude/projects/gone.json`);
+  });
+});
+
+describe("the backstop", () => {
+  it("starts a run left queued behind one whose end was cut short", async () => {
+    const session = await freshSession("cut");
+    await session.submit("tool t8", "op-1");
+    await held(session, "t8");
+    const first = await runInDurableObject(session.stub, (instance) => {
+      const runs = ledger(instance);
+      const runId = runs.busy()!.runId;
+      runs.beginEnd(runId, { status: "unanswered", reason: "cut" });
+      return runId;
+    });
+    // Queued behind the ending run, which then ends with nothing to start it.
+    await session.submit("second", "op-2");
+    await runInDurableObject(session.stub, (instance) => {
+      ledger(instance).finishEnd(first);
+    });
+    const before = (await kept(session)).length;
+    await session.stub.free("t8");
+    // The CLI's turn is over once the adapter kept what it wrote.
+    await eventually(
+      () => kept(session),
+      (entries) => entries.length > before
+    );
+
+    await runInDurableObject(session.stub, (instance) =>
+      instance.onJob(due("session:sync"))
+    );
+    expect(outcomes(await ended(session, 2))).toEqual([
+      { status: "unanswered", reason: "cut" },
+      { status: "done", text: "answer: second" }
+    ]);
   });
 });
 
@@ -511,14 +695,17 @@ describe("scope", () => {
   it("refuses a context this sandbox is not the session of, and another after the first", async () => {
     const session = await freshSession("scope");
     const input = { parts: [{ type: "text" as const, text: "hi" }] };
-    await runInDurableObject(session.stub, async (instance) => {
-      await expect(
-        instance.submit("context:other", input, {
-          operationId: "op-1",
-          reportTo: session.reportTo
-        })
-      ).rejects.toThrow(/is not the session of context context:other/);
-    });
+    for (const [contextId, reportTo] of [
+      ["context:other", session.reportTo],
+      // Another step agent of the same caller: its sessions are its own.
+      [session.contextId, { ...session.reportTo, binding: "ANOTHER_IDENTITY" }]
+    ] as const) {
+      await runInDurableObject(session.stub, async (instance) => {
+        await expect(
+          instance.submit(contextId, input, { operationId: "op-1", reportTo })
+        ).rejects.toThrow(/is not the session of context/);
+      });
+    }
     await session.submit("hi", "op-1");
     await ended(session);
     for (const reportTo of [

@@ -822,6 +822,11 @@ export abstract class SandboxObjectBase<
     });
   }
 
+  /** Mark a use, which moves the idle stop: for work a subclass does that no RPC here sees. */
+  protected async touch(): Promise<void> {
+    await this.#touch();
+  }
+
   /** Mark a use — after any stop, so a reclaim cannot erase what this call writes. */
   async #touch(): Promise<void> {
     await this.#admit();

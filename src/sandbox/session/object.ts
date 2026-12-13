@@ -25,7 +25,7 @@ import {
   type SessionRuns
 } from "@dynamicagents/agents-core/harness";
 import type { LifecycleJobContext } from "@dynamicagents/agents-core/alarm";
-import { COMPACT_INPUT } from "../constants.js";
+import { COMPACT_INPUT, COMPACT_OPERATION_PREFIX } from "../constants.js";
 import { readSessionEvent, type RunPrelude } from "./wire.js";
 import { isUnder, normalizeAbsolute, SANDBOX_ROOT } from "../workspace.js";
 import { sessionSandboxName } from "../name.js";
@@ -139,9 +139,13 @@ export abstract class HarnessSessionObject<
     return {};
   }
 
-  /** Run as each run's prelude is read, before anything reaches the model. */
+  /**
+   * Run as each run's prelude is read, before anything reaches the model. An
+   * override calls `super.beforeRun()`: a class between may admit here.
+   */
   protected async beforeRun(): Promise<void> {}
 
+  /** The session's own jobs: a subclass adding its own spreads these into them. */
   protected override sandboxJobs(): Readonly<
     Record<string, (context: LifecycleJobContext) => Promise<void>>
   > {
@@ -210,6 +214,9 @@ export abstract class HarnessSessionObject<
         ? this.runs.busy()?.runId
         : this.runs.op(operationId)?.runId;
     if (!runId) return;
+    // A use: the CLI winds the run down and commits its memory after the
+    // ledger has ended it, and an idle stop must not land meanwhile.
+    await this.touch();
     this.runs.beginEnd(runId, { status: "unanswered", reason: RUN_ABORTED });
     const state = this.runs.run(runId)?.state;
     if (state === "ending") await this.#finish(runId);
@@ -336,6 +343,12 @@ export abstract class HarnessSessionObject<
   async #deliver(runId: string): Promise<void> {
     const waiting = this.runs.queued(runId).filter((op) => !op.internal);
     if (waiting.length === 0) return;
+    // First, so a start that fails is tried again by the backstop.
+    await this.jobs.push({
+      id: JOBS.sync,
+      fn: JOBS.sync,
+      time: Date.now() + SYNC_MS
+    });
     await this.ensureRunning();
     const session = this.harness.session(await this.#open());
     for (const op of waiting) {
@@ -347,11 +360,6 @@ export abstract class HarnessSessionObject<
       if (!this.runs.isRunning(runId)) await session.abort(op.operationId);
     }
     await this.watchEgress();
-    await this.jobs.push({
-      id: JOBS.sync,
-      fn: JOBS.sync,
-      time: Date.now() + SYNC_MS
-    });
   }
 
   /**
@@ -553,23 +561,36 @@ export abstract class HarnessSessionObject<
    */
   async #sync(): Promise<void> {
     for (const runId of this.runs.ending()) await this.#finish(runId);
+    // A run left queued behind one that ended: what a cut between one run's
+    // end and the next one's start leaves.
+    const next = this.runs.startQueued();
+    if (next) await this.#deliver(next);
     const run = this.runs.busy();
+    if (run?.state !== "running") return;
     const id = this.#session;
-    if (run?.state !== "running" || id === undefined) return;
+    if (id === undefined) {
+      await this.#deliver(run.runId);
+      return;
+    }
     const session = this.harness.session(id);
-    const pending = new Set(
-      (await this.harness.pending({ session: id })).map((p) => p.operationId)
-    );
+    const pending = async () =>
+      new Set(
+        (await this.harness.pending({ session: id })).map((p) => p.operationId)
+      );
+    const held = await pending();
     const ended: string[] = [];
     const strays: string[] = [];
     let owed = false;
     for (const op of this.runs.queued(run.runId)) {
-      if (op.internal || pending.has(op.operationId)) continue;
+      if (op.internal || held.has(op.operationId)) continue;
       const receipt = await session.submit(op.text, {
         operationId: op.operationId,
         whenBusy: "steer"
       });
-      if (receipt.accepted) continue;
+      // Refused as one the container holds: open since `held` was read, the
+      // listener hears it; settled, waiting returns at once. Never waited on
+      // open, which would hold every other job for the turn.
+      if (receipt.accepted || (await pending()).has(op.operationId)) continue;
       const result = await session.wait(op.operationId);
       owed = this.#started(op.operationId, strays) || owed;
       owed = this.#settled(result, ended) || owed;
@@ -577,7 +598,8 @@ export abstract class HarnessSessionObject<
     const now = this.runs.run(run.runId);
     if (now?.state === "running" && now.turnOpen) {
       const ops = this.runs.turnOps(now.runId, now.turns);
-      if (ops.length > 0 && !ops.some((op) => pending.has(op.operationId))) {
+      const open = ops.length > 0 ? await pending() : held;
+      if (ops.length > 0 && !ops.some((op) => open.has(op.operationId))) {
         owed =
           this.#settled(await session.wait(ops[0]!.operationId), ended) || owed;
       }
@@ -604,7 +626,7 @@ export abstract class HarnessSessionObject<
   async #compactNow(): Promise<void> {
     await this.ensureRunning();
     await this.harness.session(await this.#open()).submit(COMPACT_INPUT, {
-      operationId: `compact:${crypto.randomUUID()}`,
+      operationId: `${COMPACT_OPERATION_PREFIX}${crypto.randomUUID()}`,
       whenBusy: "followUp"
     });
     await this.watchEgress();
@@ -633,9 +655,7 @@ export abstract class HarnessSessionObject<
         );
       return;
     }
-    if (
-      this.ctx.id.name !== (await sessionSandboxName(reportTo.name, contextId))
-    )
+    if (this.ctx.id.name !== (await sessionSandboxName(reportTo, contextId)))
       throw new Error(
         `this sandbox is not the session of context ${contextId} for ${reportTo.name}`
       );

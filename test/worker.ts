@@ -336,16 +336,29 @@ export class TestIdentity extends Agent<Cloudflare.Env> {
   }
 }
 
-/** Each session sandbox's CLI across its containers, and the holds its specs release. */
+/**
+ * Each session sandbox's CLI across its containers, the holds its specs
+ * release, and every entry its adapter persisted, in order.
+ */
 const clis = new Map<
   string,
-  { record: CliRecord; holds: Holds; fs: MemoryFs | undefined }
+  {
+    record: CliRecord;
+    holds: Holds;
+    fs: MemoryFs | undefined;
+    kept: unknown[];
+  }
 >();
 
 function cliOf(id: DurableObjectId) {
   let cli = clis.get(id.toString());
   if (!cli) {
-    cli = { record: emptyRecord(), holds: new Holds(), fs: undefined };
+    cli = {
+      record: emptyRecord(),
+      holds: new Holds(),
+      fs: undefined,
+      kept: []
+    };
     clis.set(id.toString(), cli);
   }
   return cli;
@@ -366,20 +379,29 @@ export class TestSessionDO extends HarnessSessionObject {
     return containerFor(ctx.id, () => {
       const fs = new MemoryFs();
       cli.fs = fs;
-      return withControlSession(
-        sessionAdapter({
-          driver: claudeCodeDriver(),
-          spawn: fakeClaudeSpawn(fs, cli.record, cli.holds),
-          fs,
-          fetch: (input, init) => {
-            const binding = fakeOf(ctx.id).intercepts.get(SESSION_HOST);
-            if (!binding) throw new Error(`nothing intercepts ${SESSION_HOST}`);
-            return binding.fetch(input, init);
-          },
-          homes: TEST_HOMES,
-          abortGraceMs: 2_000
-        })
-      );
+      const adapter = sessionAdapter({
+        driver: claudeCodeDriver(),
+        spawn: fakeClaudeSpawn(fs, cli.record, cli.holds),
+        fs,
+        fetch: (input, init) => {
+          const binding = fakeOf(ctx.id).intercepts.get(SESSION_HOST);
+          if (!binding) throw new Error(`nothing intercepts ${SESSION_HOST}`);
+          return binding.fetch(input, init);
+        },
+        homes: TEST_HOMES,
+        abortGraceMs: 2_000
+      });
+      return withControlSession({
+        ...adapter,
+        open: (context) =>
+          adapter.open({
+            ...context,
+            persist: (entries) => {
+              cli.kept.push(...structuredClone(entries));
+              context.persist(entries);
+            }
+          })
+      });
     }).asContainer();
   }
 
@@ -418,6 +440,16 @@ export class TestSessionDO extends HarnessSessionObject {
   /** Let what the CLI holds on `name` go on. */
   free(name: string): void {
     cliOf(this.ctx.id).holds.release(name);
+  }
+
+  /** Every entry the adapter persisted, across containers, in order. */
+  kept(): unknown[] {
+    return structuredClone(cliOf(this.ctx.id).kept);
+  }
+
+  /** {@link MemoryFs.growNextRead}, on the current container's disk. */
+  growNextRead(match: string, text: string): void {
+    cliOf(this.ctx.id).fs?.growNextRead(match, text);
   }
 
   /** A file on the current container's disk, as text. */

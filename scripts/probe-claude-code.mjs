@@ -195,9 +195,8 @@ register(
 const dist = (file) =>
   import(pathToFileURL(path.join(root, "dist", file)).href);
 const { egressPlan, sandboxEgress } = await dist("sandbox/egress.js");
-const { SESSION_HOST, SESSION_PATHS, COMPACT_INPUT } = await dist(
-  "sandbox/constants.js"
-);
+const { SESSION_HOST, SESSION_PATHS, COMPACT_INPUT, COMPACT_OPERATION_PREFIX } =
+  await dist("sandbox/constants.js");
 const { sessionAdapter } = await dist("sandbox/daemon/session-adapter.js");
 const { nodeSessionFs, nodeSessionSpawn } = await dist(
   "sandbox/daemon/node.js"
@@ -659,7 +658,11 @@ async function run(session, label, input, during, answers = []) {
   };
   current = turn;
   const outcome = session.run({
-    operationId: `probe:${label}`,
+    // The session's own compaction is known by its operation id, not its text.
+    operationId:
+      input === COMPACT_INPUT
+        ? `${COMPACT_OPERATION_PREFIX}${label}`
+        : `probe:${label}`,
     input,
     signal: controller.signal
   });

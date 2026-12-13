@@ -13,24 +13,28 @@ import type {
  * What it keeps to, because the adapter's correctness rests on each:
  *
  * - every stdin line with a `uuid` gets `command_lifecycle` lines: `queued`,
- *   `started`, then `completed` or `cancelled`, the lead's `completed` just
- *   after its turn's `result`;
+ *   `started`, then `completed` or `cancelled`; a line folded into a turn
+ *   completes before the turn's `result`, and the lead just after it;
+ * - every `result` names the lines it answered in `user_message_uuids`;
  * - a line written while a tool runs is folded into that turn when the tool
  *   returns; one written while the final text streams waits, and runs as a turn
  *   of its own with its own `result` after the first;
  * - `interrupt` ends the turn `error_during_execution`, and cancels the lines
  *   still queued only with `cancel_queued`; without it they run at once;
- * - `--resume` of a conversation the home does not hold exits 1, and one
- *   resumed without `--system-prompt-snapshot off` keeps the soul and servers
- *   its first request had;
+ * - `--resume` of a conversation the home does not hold answers a lone
+ *   `result` naming no line, and exits 1 before reading any; one resumed
+ *   without `--system-prompt-snapshot off` keeps the soul and servers its
+ *   first request had;
  * - `/compact` reads what the `PreCompact` hook prints.
  *
  * A line's text is its script: `tool <name>` calls a tool held until the spec
  * releases `<name>`; `final <name>` writes its answer and holds the `result`;
  * `remember <path> <text>` and `forget <path>` change a memory file; `keep
  * <path> <text>` and `drop <path>` rewrite and remove a file of its own state,
- * under `.claude/projects`; `crash` exits 1. Any other text is answered at once. A turn answers
- * `answer: <every line it took, joined by " + ">`.
+ * under `.claude/projects`; `lose` removes the conversation's file once the
+ * turn is written; `woken` finds the CLI in a turn it started itself, which
+ * answers first; `crash` exits 1. Any other text is answered at once. A turn
+ * answers `answer: <every line it took, joined by " + ">`.
  */
 
 /** The disk of one container: gone when the container is. */
@@ -38,6 +42,16 @@ export class MemoryFs implements SessionFs {
   readonly #files = new Map<string, { data: Uint8Array; mtimeMs: number }>();
   /** A write's time: workerd's clock stands still between I/O. */
   #clock = 1;
+  /** Text the next read of a path containing `match` finds appended first. */
+  #grow: { match: string; text: string } | undefined;
+
+  /**
+   * Append `text` to the next file read whose path contains `match`, as it is
+   * read: a CLI writing between the reader's `stat` and its `read`.
+   */
+  growNextRead(match: string, text: string): void {
+    this.#grow = { match, text };
+  }
 
   async files(dir: string): Promise<string[]> {
     return this.under(dir);
@@ -54,6 +68,11 @@ export class MemoryFs implements SessionFs {
   }
 
   async read(path: string, from = 0): Promise<Uint8Array> {
+    const grow = this.#grow;
+    if (grow && path.includes(grow.match)) {
+      this.#grow = undefined;
+      await this.write(path, `${this.text(path) ?? ""}${grow.text}`);
+    }
     const file = this.#files.get(path);
     if (!file) throw new Error(`ENOENT: ${path}`);
     return file.data.slice(from);
@@ -161,6 +180,8 @@ class FakeClaude implements SessionProcess {
   readonly #queue: Line[] = [];
   #turn: Turn | undefined;
   #exited = false;
+  /** Refusing its resume: it reads no line. */
+  #refused = false;
   readonly #session: string;
   readonly #resumed: boolean;
   readonly #fs: MemoryFs;
@@ -192,13 +213,14 @@ class FakeClaude implements SessionProcess {
     this.#session = resume ?? crypto.randomUUID();
     this.#resumed = resume !== undefined;
     if (resume !== undefined && this.#fs.text(this.#file()) === null) {
-      this.#exit(1, `No conversation found with session ID: ${resume}`);
+      this.#refused = true;
+      setTimeout(() => this.#refuse(resume), 0);
     } else if (resume === undefined) {
       void this.#fs.write(
         this.#file(),
         `${JSON.stringify({
           type: "snapshot",
-          soul: flag(command.argv, "--append-system-prompt") ?? null,
+          soul: this.#soul(),
           servers: this.#servers()
         })}\n`
       );
@@ -206,7 +228,7 @@ class FakeClaude implements SessionProcess {
   }
 
   write(text: string): void {
-    if (this.#exited) return;
+    if (this.#exited || this.#refused) return;
     const message = JSON.parse(text) as Record<string, unknown>;
     this.#reading = this.#reading
       .then(() => this.#read(message))
@@ -217,6 +239,21 @@ class FakeClaude implements SessionProcess {
     if (this.#exited) return;
     this.#turn?.stop?.();
     this.#exit(force ? null : 0, "");
+  }
+
+  /** A resume the home cannot serve, answered as the CLI answers it. */
+  #refuse(id: string): void {
+    const reason = `No conversation found with session ID: ${id}`;
+    this.#say({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      num_turns: 0,
+      result: "",
+      session_id: id,
+      errors: [reason]
+    });
+    this.#exit(1, reason);
   }
 
   async #read(message: Record<string, unknown>): Promise<void> {
@@ -274,6 +311,7 @@ class FakeClaude implements SessionProcess {
       stopped: false
     };
     this.#turn = turn;
+    if (lead.text === "woken") this.#wake();
     this.#lifecycle(lead, "started");
     this.#say({
       type: "system",
@@ -289,6 +327,26 @@ class FakeClaude implements SessionProcess {
       if (this.#turn === turn) this.#turn = undefined;
     }
     if (this.#queue.length > 0) await this.#next();
+  }
+
+  /** A turn the CLI ran on its own, as a wakeup runs: it answers no line written to it. */
+  #wake(): void {
+    this.#say({
+      type: "system",
+      subtype: "init",
+      session_id: this.#session,
+      cwd: "/workspace",
+      model: "claude-test"
+    });
+    this.#say({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "woke myself",
+      session_id: this.#session,
+      num_turns: 1,
+      user_message_uuids: ["wakeup"]
+    });
   }
 
   async #work(turn: Turn, lead: Line): Promise<void> {
@@ -352,15 +410,18 @@ class FakeClaude implements SessionProcess {
       if (turn.stopped) return this.#stopped(turn);
     }
     await this.#append({ type: "assistant", text: answer });
+    if (verb === "lose") await this.#fs.rm(this.#file());
+    for (const line of turn.lines.slice(1)) this.#lifecycle(line, "completed");
     this.#say({
       type: "result",
       subtype: "success",
       is_error: false,
       result: answer,
       session_id: this.#session,
-      num_turns: 1
+      num_turns: 1,
+      user_message_uuids: turn.lines.map((line) => line.uuid)
     });
-    for (const line of turn.lines) this.#lifecycle(line, "completed");
+    this.#lifecycle(lead, "completed");
   }
 
   /** An interrupted turn, as the CLI ends one. */
@@ -371,7 +432,8 @@ class FakeClaude implements SessionProcess {
       is_error: true,
       terminal_reason: "aborted_tools",
       session_id: this.#session,
-      num_turns: 1
+      num_turns: 1,
+      user_message_uuids: turn.lines.map((line) => line.uuid)
     });
     for (const line of turn.lines) this.#lifecycle(line, "cancelled");
   }
@@ -387,7 +449,8 @@ class FakeClaude implements SessionProcess {
       is_error: false,
       result: "",
       session_id: this.#session,
-      num_turns: 0
+      num_turns: 0,
+      user_message_uuids: turn.lines.map((line) => line.uuid)
     });
     for (const line of turn.lines) this.#lifecycle(line, "completed");
   }
@@ -451,14 +514,18 @@ class FakeClaude implements SessionProcess {
     }
     return {
       lines: turn.lines.map((line) => line.text),
-      soul: keepsSnapshot
-        ? (snapshot?.soul ?? null)
-        : (flag(this.#command.argv, "--append-system-prompt") ?? null),
+      soul: keepsSnapshot ? (snapshot?.soul ?? null) : this.#soul(),
       servers: keepsSnapshot ? (snapshot?.servers ?? []) : this.#servers(),
       skills: [...this.#under(`${home}/.claude/skills`).keys()].sort(),
       memory,
       history: this.#resumed ? this.#entries().length - 1 : 0
     };
+  }
+
+  /** The soul the CLI appends to its system prompt, read from its file. */
+  #soul(): string | null {
+    const path = flag(this.#command.argv, "--append-system-prompt-file");
+    return path ? this.#fs.text(path) : null;
   }
 
   #servers(): string[] {

@@ -23,8 +23,15 @@ export const SESSION_PATHS = {
   tools: "/mcp"
 } as const;
 
-/** The input a session compacts its conversation with, and pulls no prelude for. */
+/** The input a session compacts its conversation with. */
 export const COMPACT_INPUT = "/compact";
+
+/**
+ * What a session's own compaction's operation id starts with: the daemon
+ * knows a compaction by it, pulling no prelude, and the ledger never holds
+ * one. A person's `/compact` is an ordinary run.
+ */
+export const COMPACT_OPERATION_PREFIX = "compact:";
 
 /**
  * The harness's own root session, which a sandbox keeps for control prompts:
