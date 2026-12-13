@@ -77,14 +77,18 @@ describe("the session host", () => {
       });
       instance.readFile = async (path) =>
         new TextEncoder().encode("a".repeat(sizes[path]!));
-      return [
+      const read = [
         await instance.readSessionFile("small.txt", 64),
         await instance.readSessionFile("large.txt", 64)
       ];
+      // A file that grew between its stat and its read.
+      instance.readFile = async () => new TextEncoder().encode("a".repeat(65));
+      return [...read, await instance.readSessionFile("small.txt", 64)];
     });
     expect(reads).toEqual([
       { ok: true, bytes: new TextEncoder().encode("a".repeat(64)) },
-      { ok: false, reason: "large.txt is over 64 bytes" }
+      { ok: false, reason: "large.txt is over 64 bytes" },
+      { ok: false, reason: "small.txt is over 64 bytes" }
     ]);
   });
 

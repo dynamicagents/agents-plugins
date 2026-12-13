@@ -1178,6 +1178,15 @@ export abstract class SandboxObjectBase<
           .catch(() => undefined);
       }
     }
+    // What a start restores from goes with the container and the backups,
+    // whatever a subclass keeps: a start would otherwise restore a disk the
+    // reclaim emptied, or fail on a backup it deleted.
+    this.ctx.storage.sql.exec("DELETE FROM sandbox_checkouts");
+    await this.ctx.storage.delete([
+      HARNESS_WORKSPACE_KEY,
+      CHECKPOINT_KEY,
+      INSTALL_KEY
+    ]);
     await this.reclaimStorage();
     return { reclaimed: true, idleMs };
   }

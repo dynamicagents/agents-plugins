@@ -44,7 +44,11 @@ import {
 
 /** The session's disk, as the adapter reads and writes it. Absolute paths. */
 export interface SessionFs {
-  /** Every file under `dir`, at any depth. Empty for a missing directory. */
+  /**
+   * Every file under `dir`, at any depth. Empty for a missing directory, and
+   * throws on any other failure: a memory commit reads a file missing from
+   * the list as deleted.
+   */
   files(dir: string): Promise<string[]>;
   stat(path: string): Promise<{ size: number; mtimeMs: number } | null>;
   /** `path`'s bytes from `from` to its end. */
@@ -574,11 +578,14 @@ class LiveSession implements AdapterSession {
 /**
  * The session's state directories, kept in the sandbox as persisted entries
  * and written back, in order, in a new container. A conversation file only
- * grows, so one that grew ships what it gained, and one that changed any other
- * way ships whole.
+ * grows, so one whose kept bytes are unchanged ships what it gained; one that
+ * changed any other way ships whole, and one that is gone ships its removal.
  */
 class FileMirror {
-  readonly #seen = new Map<string, { size: number; mtimeMs: number }>();
+  readonly #seen = new Map<
+    string,
+    { size: number; mtimeMs: number; digest: string }
+  >();
 
   constructor(
     readonly fs: SessionFs,
@@ -598,45 +605,64 @@ class FileMirror {
         offset?: unknown;
         data?: unknown;
       };
-      if (
-        file?.kind !== "file" ||
-        typeof file.path !== "string" ||
-        typeof file.offset !== "number" ||
-        typeof file.data !== "string"
-      )
-        continue;
+      if (typeof file?.path !== "string") continue;
       const path = inside(this.home, file.path);
-      if (path) await this.fs.write(path, fromBase64(file.data), file.offset);
+      if (!path) continue;
+      if (file.kind === "removed") await this.fs.rm(path);
+      else if (
+        file.kind === "file" &&
+        typeof file.offset === "number" &&
+        typeof file.data === "string"
+      )
+        await this.fs.write(path, fromBase64(file.data), file.offset);
     }
     for (const file of await this.#files()) {
       const stat = await this.fs.stat(file);
-      if (stat) this.#seen.set(file, stat);
+      if (!stat) continue;
+      const bytes = await this.fs.read(file);
+      this.#seen.set(file, {
+        size: bytes.length,
+        mtimeMs: stat.mtimeMs,
+        digest: await sha256(bytes)
+      });
     }
   }
 
   async collect(): Promise<JsonValue[]> {
     const entries: JsonValue[] = [];
-    for (const file of await this.#files()) {
+    const files = await this.#files();
+    for (const file of files) {
       const stat = await this.fs.stat(file);
       if (!stat) continue;
       const seen = this.#seen.get(file);
       if (seen && seen.size === stat.size && seen.mtimeMs === stat.mtimeMs)
         continue;
-      const from = seen && stat.size > seen.size ? seen.size : 0;
-      const bytes = await this.fs.read(file, from);
+      const bytes = await this.fs.read(file);
+      const appended =
+        seen !== undefined &&
+        bytes.length > seen.size &&
+        (await sha256(bytes.subarray(0, seen.size))) === seen.digest;
+      const from = appended ? seen.size : 0;
       const path = file.slice(this.home.length + 1);
-      for (let at = 0; at < Math.max(bytes.length, 1); at += PIECE_BYTES) {
+      for (let at = from; at < Math.max(bytes.length, 1); at += PIECE_BYTES) {
         entries.push({
           kind: "file",
           path,
-          offset: from + at,
+          offset: at,
           data: toBase64(bytes.subarray(at, at + PIECE_BYTES))
         });
       }
       this.#seen.set(file, {
-        size: from + bytes.length,
-        mtimeMs: stat.mtimeMs
+        size: bytes.length,
+        mtimeMs: stat.mtimeMs,
+        digest: await sha256(bytes)
       });
+    }
+    const present = new Set(files);
+    for (const file of [...this.#seen.keys()]) {
+      if (present.has(file)) continue;
+      entries.push({ kind: "removed", path: file.slice(this.home.length + 1) });
+      this.#seen.delete(file);
     }
     return entries;
   }
@@ -662,10 +688,10 @@ function inside(root: string, path: string): string | undefined {
   return parts.length === 0 ? root : `${root}/${parts.join("/")}`;
 }
 
-async function sha256(text: string): Promise<string> {
+async function sha256(data: string | Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
-    new TextEncoder().encode(text)
+    typeof data === "string" ? new TextEncoder().encode(data) : data
   );
   return [...new Uint8Array(digest)]
     .map((b) => b.toString(16).padStart(2, "0"))

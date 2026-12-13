@@ -280,9 +280,11 @@ export abstract class HarnessSessionObject<
     if (stat.size > maxBytes)
       return { ok: false, reason: `${path} is over ${maxBytes} bytes` };
     const bytes = await this.readFile(full);
-    return bytes
-      ? { ok: true, bytes }
-      : { ok: false, reason: `there is no file at ${path}` };
+    if (!bytes) return { ok: false, reason: `there is no file at ${path}` };
+    // Again after the read: the file may have grown since its `stat`.
+    if (bytes.length > maxBytes)
+      return { ok: false, reason: `${path} is over ${maxBytes} bytes` };
+    return { ok: true, bytes };
   }
 
   /**
@@ -621,9 +623,13 @@ export abstract class HarnessSessionObject<
       );
     const held = this.#scope();
     if (held) {
-      if (held.contextId !== contextId || held.reportTo.name !== reportTo.name)
+      if (
+        held.contextId !== contextId ||
+        held.reportTo.name !== reportTo.name ||
+        held.reportTo.binding !== reportTo.binding
+      )
         throw new Error(
-          `this session runs context ${held.contextId} for ${held.reportTo.name}`
+          `this session runs context ${held.contextId} for ${held.reportTo.binding} ${held.reportTo.name}`
         );
       return;
     }

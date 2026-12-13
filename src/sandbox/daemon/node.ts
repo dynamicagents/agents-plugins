@@ -28,7 +28,10 @@ export const nodeSessionFs: SessionFs = {
     const files: string[] = [];
     const walk = async (at: string): Promise<void> => {
       const entries = await readdir(at, { withFileTypes: true }).catch(
-        () => []
+        (err: NodeJS.ErrnoException) => {
+          if (err.code === "ENOENT") return [];
+          throw err;
+        }
       );
       for (const entry of entries) {
         const path = join(at, entry.name);

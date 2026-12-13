@@ -27,8 +27,9 @@ import type {
  *
  * A line's text is its script: `tool <name>` calls a tool held until the spec
  * releases `<name>`; `final <name>` writes its answer and holds the `result`;
- * `remember <path> <text>` and `forget <path>` change a memory file; `crash`
- * exits 1. Any other text is answered at once. A turn answers
+ * `remember <path> <text>` and `forget <path>` change a memory file; `keep
+ * <path> <text>` and `drop <path>` rewrite and remove a file of its own state,
+ * under `.claude/projects`; `crash` exits 1. Any other text is answered at once. A turn answers
  * `answer: <every line it took, joined by " + ">`.
  */
 
@@ -301,6 +302,9 @@ class FakeClaude implements SessionProcess {
     }
     if (verb === "remember" && name) await this.#remember(name, rest.join(" "));
     if (verb === "forget" && name) await this.#forget(name);
+    if (verb === "keep" && name)
+      await this.#fs.write(this.#stateFile(name), rest.join(" "));
+    if (verb === "drop" && name) await this.#fs.rm(this.#stateFile(name));
     if (verb === "tool" && name) {
       turn.phase = "tool";
       this.#say({
@@ -422,6 +426,10 @@ class FakeClaude implements SessionProcess {
   async #remember(path: string, text: string): Promise<void> {
     const dir = this.#memoryDir();
     if (dir) await this.#fs.write(`${dir}/${path}`, text);
+  }
+
+  #stateFile(path: string): string {
+    return `${this.#command.home}/.claude/projects/${path}`;
   }
 
   async #forget(path: string): Promise<void> {

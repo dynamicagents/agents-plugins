@@ -398,6 +398,32 @@ describe("a new container", () => {
     );
     expect(record.turns[1]).toMatchObject({ lines: ["second"], history: 2 });
   });
+
+  it("restores a rewritten state file whole, and not one the CLI removed", async () => {
+    const session = await freshSession("rewrite");
+    const inputs = [
+      "keep notes.json aaaa",
+      "keep gone.json x",
+      // Longer, with nothing of what was kept: not an append.
+      "keep notes.json bbbbbbbb",
+      "drop gone.json"
+    ];
+    for (const [i, input] of inputs.entries()) {
+      await session.submit(input, `op-${i + 1}`);
+      await ended(session, i + 1);
+    }
+    await session.stub.crash();
+    await session.submit("third", "op-5");
+    await ended(session, 5);
+
+    const home = (await cli(session)).spawns[0]!.home;
+    expect(
+      await session.stub.diskFile(`${home}/.claude/projects/notes.json`)
+    ).toBe("bbbbbbbb");
+    expect(
+      await session.stub.diskFiles(`${home}/.claude/projects`)
+    ).not.toContain(`${home}/.claude/projects/gone.json`);
+  });
 });
 
 describe("asking", () => {
@@ -495,24 +521,44 @@ describe("scope", () => {
     });
     await session.submit("hi", "op-1");
     await ended(session);
-    await runInDurableObject(session.stub, async (instance) => {
-      await expect(
-        instance.submit(session.contextId, input, {
-          operationId: "op-2",
-          reportTo: { ...session.reportTo, name: "someone-else" }
-        })
-      ).rejects.toThrow(/runs context/);
-    });
+    for (const reportTo of [
+      { ...session.reportTo, name: "someone-else" },
+      { ...session.reportTo, binding: "ANOTHER_IDENTITY" }
+    ]) {
+      await runInDurableObject(session.stub, async (instance) => {
+        await expect(
+          instance.submit(session.contextId, input, {
+            operationId: "op-2",
+            reportTo
+          })
+        ).rejects.toThrow(/runs context/);
+      });
+    }
   });
 
   it("keeps the runs and the scope through a reclaim, and starts a fresh conversation", async () => {
     const session = await freshSession("reclaim");
     await session.submit("first", "op-1");
     const before = await ended(session);
+    // What a start restores from: a checkout's backup, and the disk's snapshot.
+    await runInDurableObject(session.stub, async (_, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO sandbox_checkouts (dir, kind, repo, backup, noted_at) VALUES ('/workspace/r', 'repo', 'o/r', '{}', 0)"
+      );
+      await state.storage.put("container-harness:workspace", { key: "k" });
+    });
     expect(await session.stub.reclaimIfIdle(0)).toMatchObject({
       reclaimed: true
     });
     expect(await session.events()).toEqual(before);
+    expect(
+      await runInDurableObject(session.stub, async (_, state) => ({
+        checkouts: state.storage.sql
+          .exec("SELECT dir FROM sandbox_checkouts")
+          .toArray(),
+        snapshot: await state.storage.get("container-harness:workspace")
+      }))
+    ).toEqual({ checkouts: [], snapshot: undefined });
 
     await session.submit("second", "op-2");
     const after = await ended(session, 2);
