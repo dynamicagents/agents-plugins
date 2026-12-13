@@ -375,7 +375,7 @@ try {
         await turn.said((line) => line.type === "assistant" && usesTool(line));
         turn.steered = await session.steer(SAY.steer);
       },
-      [{ tool: "sleep 3" }]
+      [{ tool: "for i in 1 2 3; do sleep 1; done" }]
     );
     checkRun("steered run", runs.steered, 2);
     check(
@@ -432,7 +432,9 @@ try {
         );
         turn.abort();
       },
-      [{ tool: "sleep 60" }]
+      // Not a standalone `sleep`, which the CLI refuses as a tool error
+      // before it runs, and the abort would then land on the answer.
+      [{ tool: "for i in $(seq 60); do sleep 1; done" }]
     );
     // Long enough for a queued line the interrupt left to start a turn.
     await sleep(3_000);
@@ -441,6 +443,7 @@ try {
       "an abort ends the turn and cancels the input queued behind it, and the CLI lives",
       runs.interrupted.outcome?.status === "unanswered" &&
         runs.interrupted.outcome.reason === "aborted" &&
+        results(runs.interrupted).at(-1)?.terminal_reason === "aborted_tools" &&
         states.length === 2 &&
         states.every((state) => state === "cancelled") &&
         !requests.some((r) => carries(r, SAY.queued)) &&
