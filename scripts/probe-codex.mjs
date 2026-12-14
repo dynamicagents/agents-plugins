@@ -24,8 +24,9 @@
  * runs; one sent while the answer streams; an abort with an input folded into
  * the turn; a request to remember, whose note syncs; an agent the root starts
  * and leaves working, and one it starts before an abort; a new Definition
- * version, which respawns Codex and compacts so the new soul applies; and
- * `/compact`. Then the session opens again on an empty disk from what the
+ * version, which respawns Codex and compacts so the new soul applies;
+ * `/compact`; and `/compact` sent while a tool runs, which Codex would compact
+ * at once, interrupting the turn, were it not held until the turn ends. Then the session opens again on an empty disk from what the
  * adapter kept, as in a new container, and resumes; and a session whose
  * conversation is gone starts a new one, saying so. `--live` runs the plain
  * run, the new version, the new container and the missing conversation: the
@@ -133,6 +134,8 @@ const SKILL = "probe-skill";
 const UNKNOWN_THREAD = randomUUID();
 /** Carries a request's index through the gateway; removed before upstream. */
 const PROBE_ID = "x-codex-probe-id";
+/** The headers the egress swaps the account's credential into. */
+const CREDENTIAL_HEADERS = new Set(["authorization", "chatgpt-account-id"]);
 /** What Codex says on stderr of a configuration key it does not know. */
 const IGNORED_KEY = /unrecognized configuration|is ignoring/i;
 /** The app-server's line for an agent the root started. */
@@ -615,6 +618,28 @@ try {
         ),
       describeRun(runs.compacted)
     );
+
+    runs.compactSteered = await run(
+      session,
+      "compact-steered",
+      SAY.tool,
+      async (turn) => {
+        await turn.said(rootItemStarted("commandExecution"));
+        turn.steered = session.steer(COMPACT_INPUT);
+      },
+      [{ tool: "for i in 1 2 3; do sleep 1; done" }]
+    );
+    check(
+      "/compact sent while a tool runs waits for the turn, whose answer is said, and then compacts",
+      runs.compactSteered.steered === true &&
+        runs.compactSteered.outcome?.status === "done" &&
+        rootTurns(runs.compactSteered)
+          .map((t) => t.status)
+          .join() === "completed,completed" &&
+        texts(runs.compactSteered).includes(REPLY) &&
+        requestsOf(runs.compactSteered).some((r) => isCompaction(r)),
+      describeRun(runs.compactSteered)
+    );
   }
 
   // A new container: a disk with nothing on it, and what the adapter kept.
@@ -762,7 +787,21 @@ try {
   late.release.resolve();
   for (const spawned of spawns) spawned.handle?.kill(true);
   if (keep) {
-    writeFileSync(path.join(tmp, "requests.json"), JSON.stringify(requests));
+    // Upstream of the egress, a request carries the account's credential.
+    const kept = requests.map((r) =>
+      r.upstream
+        ? {
+            ...r,
+            upstream: Object.fromEntries(
+              Object.entries(r.upstream).map(([name, value]) => [
+                name,
+                CREDENTIAL_HEADERS.has(name) ? "[redacted]" : value
+              ])
+            )
+          }
+        : r
+    );
+    writeFileSync(path.join(tmp, "requests.json"), JSON.stringify(kept));
     writeFileSync(
       path.join(tmp, "spawns.json"),
       JSON.stringify(

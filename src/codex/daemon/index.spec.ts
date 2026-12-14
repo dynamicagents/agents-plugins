@@ -580,6 +580,33 @@ describe("a turn", () => {
     });
   });
 
+  it("says the answer an interrupted turn had finished, rather than lose it", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("one", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.say("item/completed", {
+      threadId: "th-1",
+      turnId: "t-1",
+      item: {
+        type: "agentMessage",
+        id: "m",
+        text: "finished",
+        phase: "final_answer"
+      }
+    });
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-1", "interrupted")
+      })
+    ).toEqual([
+      { kind: "text", text: "finished", key: "op-1:text:0" },
+      { kind: "line", id: "u-1", state: "completed" },
+      { kind: "answer", text: "", lines: ["u-1"], error: "aborted" }
+    ]);
+  });
+
   it("answers for nobody a turn Codex started itself, even one that ended while an input was on its way", () => {
     const wire = connect();
     started(wire);
@@ -620,6 +647,119 @@ describe("a turn", () => {
       { kind: "line", id: "u-1", state: "completed" },
       { kind: "answer", text: "done", lines: ["u-1"] }
     ]);
+  });
+});
+
+describe("a compaction", () => {
+  // Codex compacts at once, interrupting the turn running.
+  it("waits for the turn it would end, then starts its line and compacts", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("go", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.connection.input("/compact", "c-1");
+    expect(wire.methods()).not.toContain("thread/compact/start");
+    wire.say("item/completed", {
+      threadId: "th-1",
+      turnId: "t-1",
+      item: {
+        type: "agentMessage",
+        id: "m",
+        text: "done",
+        phase: "final_answer"
+      }
+    });
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-1", "completed")
+      })
+    ).toEqual([
+      { kind: "line", id: "u-1", state: "completed" },
+      { kind: "answer", text: "done", lines: ["u-1"] }
+    ]);
+    expect(wire.last("thread/compact/start").params).toEqual({
+      threadId: "th-1"
+    });
+    expect(wire.reply("thread/compact/start", {})).toEqual([
+      { kind: "line", id: "c-1", state: "started" }
+    ]);
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-c") });
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-c", "completed")
+      })
+    ).toEqual([
+      { kind: "line", id: "c-1", state: "completed" },
+      { kind: "answer", text: "", lines: ["c-1"] }
+    ]);
+  });
+
+  it("waits for an input sent before it, and takes the turn after that input's as its own", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("go", "u-1");
+    wire.connection.input("/compact", "c-1");
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-1") });
+    wire.reply("turn/start", { turn: turn("t-1") });
+    expect(wire.methods()).not.toContain("thread/compact/start");
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-1", "completed")
+      })
+    ).toEqual([
+      { kind: "line", id: "u-1", state: "completed" },
+      { kind: "answer", text: "", lines: ["u-1"] }
+    ]);
+    wire.connection.input("after", "u-2");
+    wire.reply("thread/compact/start", {});
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-c") });
+    expect(wire.methods().filter((m) => m === "turn/start")).toHaveLength(1);
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-c", "completed")
+      })
+    ).toEqual([
+      { kind: "line", id: "c-1", state: "completed" },
+      { kind: "answer", text: "", lines: ["c-1"] }
+    ]);
+    expect(wire.last("turn/start").params).toMatchObject({
+      clientUserMessageId: "u-2"
+    });
+  });
+
+  it("goes with the run when it is stopped before it was sent", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("go", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.connection.input("/compact", "c-1");
+    expect(wire.connection.interrupt()).toEqual([
+      { kind: "line", id: "c-1", state: "cancelled" }
+    ]);
+    expect(wire.last("turn/interrupt").params).toEqual({
+      threadId: "th-1",
+      turnId: "t-1"
+    });
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-1", "interrupted")
+      })
+    ).toContainEqual({
+      kind: "answer",
+      text: "",
+      lines: ["u-1"],
+      error: "aborted"
+    });
+    expect(wire.methods()).not.toContain("thread/compact/start");
+    wire.connection.input("next", "u-2");
+    expect(wire.last("turn/start").params).toMatchObject({
+      clientUserMessageId: "u-2"
+    });
   });
 });
 

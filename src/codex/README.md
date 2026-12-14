@@ -61,6 +61,9 @@ new process. So a new Definition version respawns Codex on the same conversation
 compacts it before the run's input, with a note saying why. The run pays one
 compaction per Definition change.
 
+**A compaction waits for the turn it would end.** Codex compacts at once, interrupting
+the running turn, so a `/compact` sent mid-run is held until the turn has answered.
+
 **`compactInstructions`** follow Codex's own compaction prompt (`CODEX_COMPACT_PROMPT`),
 which `compact_prompt` would otherwise replace.
 

@@ -23,8 +23,9 @@ import type { CliRecord, Holds, MemoryFs, TurnSeen } from "./fake-cli.js";
  *   "no rollout found"; a resumed thread keeps its soul until a compaction in
  *   the process that resumed it, which takes the soul the resume carried;
  * - `thread/compact/start` is a turn of its own, holding a `contextCompaction`
- *   item, with `compact_prompt` as its prompt. It fails, applying nothing,
- *   when `$CODEX_HOME/.fail-compaction` exists, which it removes;
+ *   item, with `compact_prompt` as its prompt. Sent while a turn runs, it
+ *   interrupts that turn first. It fails, applying nothing, when
+ *   `$CODEX_HOME/.fail-compaction` exists, which it removes;
  * - a helper agent runs in a thread of its own, its turn outliving the root's
  *   and untouched by the root's interrupt;
  * - with memory on, a folder unlike its git baseline is consolidated when the
@@ -53,6 +54,8 @@ interface Turn {
   restart: boolean;
   stopped: boolean;
   stop?: () => void;
+  /** Settles once it has ended. */
+  ended?: Promise<void>;
 }
 
 interface Agent {
@@ -198,7 +201,7 @@ class FakeCodex implements SessionProcess {
     };
     this.#turn = turn;
     this.#respond(id, { turn: { id: turn.id, status: "inProgress" } });
-    void this.#work(turn).finally(() => {
+    turn.ended = this.#work(turn).finally(() => {
       if (this.#turn === turn) this.#turn = undefined;
     });
   }
@@ -229,6 +232,7 @@ class FakeCodex implements SessionProcess {
       turn: { id: turn.id, status: "inProgress" }
     });
     await this.#take(turn, lead, seen, false);
+    if (turn.stopped) return this.#stopped(turn);
     const [verb, name, ...rest] = lead.text.split(" ");
     if (verb === "crash") {
       this.#exit(1, "boom");
@@ -455,10 +459,15 @@ class FakeCodex implements SessionProcess {
   }
 
   async #compact(id: unknown): Promise<void> {
-    if (this.#turn || this.#compacting)
-      return this.#refuse(id, "a turn is in progress");
+    if (this.#compacting) return this.#refuse(id, "a compaction is running");
     this.#compacting = true;
     this.#respond(id, {});
+    const running = this.#turn;
+    if (running) {
+      running.stopped = true;
+      running.stop?.();
+      await running.ended;
+    }
     const turn = crypto.randomUUID();
     this.#say("turn/started", {
       threadId: this.#root,

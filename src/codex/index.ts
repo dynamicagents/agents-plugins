@@ -1,5 +1,5 @@
 /**
- * `@dynamicagents/agents-plugins/codex` — a core harness that runs OpenAI's
+ * `@dynamicagents/agents-plugins/codex`: a core harness that runs OpenAI's
  * Codex CLI, signed in to ChatGPT.
  *
  * ## What it contributes

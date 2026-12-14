@@ -63,10 +63,15 @@ export function itemStartedCard(item: Item): Card | undefined {
         body ? [section("Input", body, "code")] : []
       );
     }
-    case "dynamicToolCall":
-      return open(str(item.tool) ?? "Tool", firstString(item.arguments), [
-        section("Input", json(item.arguments), "code")
-      ]);
+    case "dynamicToolCall": {
+      const args = item.arguments;
+      const body = args === undefined || args === null ? "" : json(args);
+      return open(
+        str(item.tool) ?? "Tool",
+        firstString(args),
+        body ? [section("Input", body, "code")] : []
+      );
+    }
     case "webSearch":
       return open("Web Search", str(item.query));
     case "collabAgentToolCall":

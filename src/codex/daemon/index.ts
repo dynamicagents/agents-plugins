@@ -1,5 +1,5 @@
 /**
- * `@dynamicagents/agents-plugins/codex/daemon` — Codex as a session sandbox's
+ * `@dynamicagents/agents-plugins/codex/daemon`: Codex as a session sandbox's
  * CLI: the driver `serveSandboxDaemon` runs one long-lived `codex app-server`
  * with, spoken to in JSON-RPC over its stdio. Node-only, like the daemon it
  * plugs into.
@@ -8,7 +8,8 @@
  * (`scripts/probe-codex.mjs`), and the probe re-checks every one at a new
  * version: a `turn/start` sent while a turn runs is folded into it; the soul of
  * a resumed thread changes only when a new process resumes it and then
- * compacts; an interrupt of the root turn does not reach a helper agent's.
+ * compacts; a compaction sent while a turn runs ends that turn; an interrupt
+ * of the root turn does not reach a helper agent's.
  */
 import type {
   ConnectionStart,
@@ -127,7 +128,7 @@ export function codexDriver(options: CodexDriverOptions = {}): SessionDriver {
 
 /**
  * The session's environment. Git's identity is an environment, as in
- * `/claude-code`, applied after `env` so the four keys are one answer, and
+ * `/claude-code`, applied after `env` so `GIT_AUTHOR_*` and `GIT_COMMITTER_*` are one answer, and
  * `CODEX_HOME` last, since the sandbox keeps only what is under it.
  */
 function sessionEnv(
@@ -292,7 +293,11 @@ const FINISHED_KEPT = 32;
  * starts the next. So no input races a turn's end the way a steer would.
  *
  * **Inputs wait while the thread is not ready**: until its id is known, and
- * while a compaction runs, since a turn started then would race it.
+ * while a compaction waits or runs, since a turn started then would race it.
+ *
+ * **A compaction waits for the turn it would end.** Codex interrupts a running
+ * turn to compact, so one is sent only once no root turn runs and no input is
+ * on its way.
  *
  * **Only the root thread's turns answer.** A helper agent's thread runs beside
  * them and the transcript does not show it. An interrupt stops it too, and so
@@ -308,9 +313,13 @@ class CodexConnection implements DriverConnection {
   /** Not ready: waiting for the thread, or for a compaction to finish. */
   #blocked = true;
   readonly #held: Op[] = [];
-  /** The compaction running now: its line, if the adapter wrote one, and whether it brings in a new Definition. */
-  #compaction: { id?: string; refresh: boolean; turn?: string } | undefined;
-  /** The root thread's running turn. */
+  /**
+   * The compaction asked for: its line, if the adapter wrote one, whether it
+   * brings in a new Definition, whether it was sent, and its turn once started.
+   */
+  #compaction:
+    { id?: string; refresh: boolean; sent: boolean; turn?: string } | undefined;
+  /** The root thread's running turn, known from its start or from the response that named it. */
   #turn: string | undefined;
   /** Inputs sent whose turn is not known yet. */
   readonly #inFlight = new Set<string>();
@@ -380,6 +389,13 @@ class CodexConnection implements DriverConnection {
   interrupt(): DriverSignal[] {
     const signals: DriverSignal[] = [];
     const dropped = this.#held.splice(0);
+    // A compaction still waiting for a turn to end goes with the run.
+    const waiting = this.#compaction;
+    if (waiting?.id !== undefined && !waiting.sent) {
+      dropped.unshift({ kind: "compact", id: waiting.id });
+      this.#compaction = undefined;
+      this.#blocked = false;
+    }
     for (const op of dropped)
       signals.push({ kind: "line", id: op.id, state: "cancelled" });
     const refreshing =
@@ -499,27 +515,30 @@ class CodexConnection implements DriverConnection {
       },
       (result, error) => {
         this.#inFlight.delete(id);
+        const turn = error ? undefined : str(record(result.turn).id);
+        if (turn && !this.#finished.includes(turn)) {
+          // Running, though its `turn/started` may be yet to come.
+          this.#turn = turn;
+          this.#turnOf(turn).lines.add(id);
+          this.#interruptIfWanted(turn);
+          return this.#settleUnclaimed();
+        }
+        this.#compactIfIdle();
         if (error)
           return [
             { kind: "line", id, state: "completed" },
             { kind: "answer", text: "", error, lines: [id] },
             ...this.#settleUnclaimed()
           ];
-        const turn = str(record(result.turn).id);
         if (!turn) return this.#settleUnclaimed();
-        if (this.#finished.includes(turn)) {
-          // Folded into a turn that has ended since: its answer is this input's.
-          const answer = this.#unclaimed.get(turn);
-          this.#unclaimed.delete(turn);
-          return [
-            { kind: "line", id, state: "completed" },
-            ...(answer ? [{ ...answer, lines: [id] } as DriverSignal] : []),
-            ...this.#settleUnclaimed()
-          ];
-        }
-        this.#turnOf(turn).lines.add(id);
-        this.#interruptIfWanted(turn);
-        return this.#settleUnclaimed();
+        // Folded into a turn that has ended since: its answer is this input's.
+        const answer = this.#unclaimed.get(turn);
+        this.#unclaimed.delete(turn);
+        return [
+          { kind: "line", id, state: "completed" },
+          ...(answer ? [{ ...answer, lines: [id] } as DriverSignal] : []),
+          ...this.#settleUnclaimed()
+        ];
       }
     );
   }
@@ -527,7 +546,27 @@ class CodexConnection implements DriverConnection {
   /** A compaction: one of the adapter's, under `id`, or the one that brings in a new Definition. */
   #compact(id: string | undefined, refresh: boolean): void {
     this.#blocked = true;
-    this.#compaction = { ...(id ? { id } : {}), refresh };
+    this.#compaction = { ...(id ? { id } : {}), refresh, sent: false };
+    this.#compactIfIdle();
+  }
+
+  /**
+   * Send the compaction waiting, once nothing would be interrupted by it.
+   * Inputs wait meanwhile, so the next root turn to start is its own.
+   */
+  #compactIfIdle(): void {
+    const compaction = this.#compaction;
+    if (
+      !compaction ||
+      compaction.sent ||
+      this.#turn !== undefined ||
+      this.#inFlight.size > 0
+    )
+      return;
+    compaction.sent = true;
+    // Its line starts now, which tells the adapter an answer before it was not the run's last.
+    if (compaction.id)
+      this.#notices.push({ kind: "line", id: compaction.id, state: "started" });
     this.#request(
       "thread/compact/start",
       { threadId: this.#thread },
@@ -686,7 +725,7 @@ class CodexConnection implements DriverConnection {
         }
         this.#turn = turn;
         this.#turnOf(turn);
-        if (this.#compaction && !this.#compaction.turn)
+        if (this.#compaction?.sent && !this.#compaction.turn)
           this.#compaction.turn = turn;
         this.#interruptIfWanted(turn);
         return [];
@@ -787,6 +826,9 @@ class CodexConnection implements DriverConnection {
           ? (str(record(turn.error).message) ?? "the turn failed")
           : undefined;
     if (this.#compaction?.turn === id) return this.#compacted(error);
+    this.#compactIfIdle();
+    // A message it finished is the run's work, though the turn did not end well.
+    const kept = error && state.answer ? [this.#text(state.answer)] : [];
     const lines = [...state.lines];
     const answer: DriverSignal = {
       kind: "answer",
@@ -796,9 +838,10 @@ class CodexConnection implements DriverConnection {
     };
     if (lines.length === 0 && this.#inFlight.size > 0) {
       this.#unclaimed.set(id, answer);
-      return [];
+      return kept;
     }
     return [
+      ...kept,
       ...lines.map((line): DriverSignal => ({
         kind: "line",
         id: line,

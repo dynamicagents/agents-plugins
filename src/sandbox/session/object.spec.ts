@@ -853,6 +853,39 @@ describe("only Codex", () => {
     ]);
   });
 
+  /**
+   * Codex compacts at once, interrupting the turn running, so a `/compact`
+   * folded in waits for the turn to end: its answer is said, and the run ends
+   * with the compaction.
+   */
+  it("compacts for a /compact sent while a tool runs once the turn has answered", async () => {
+    const session = await freshSession("compact-steered", "codex");
+    await session.submit("tool t1", "op-1");
+    await held(session, "t1");
+    await session.submit("/compact", "op-2");
+    await eventually(
+      () => session.events(),
+      (events) => events.some((e) => e.type === "fold")
+    );
+    await session.stub.free("t1");
+
+    expect(said(await ended(session))).toEqual([
+      { type: "run-start", operations: ["op-1"] },
+      { type: "text", text: "working on tool t1", key: "op-1:text:0" },
+      { type: "fold", operationId: "op-2" },
+      { type: "text", text: "answer: tool t1", key: "op-1:answer:1" },
+      {
+        type: "run-end",
+        operations: ["op-1", "op-2"],
+        withdrawn: [],
+        outcome: { status: "done", text: "" }
+      }
+    ]);
+    const record = await cli(session);
+    expect(record.turns.map((turn) => turn.lines)).toEqual([["tool t1"]]);
+    expect(record.compactions).toHaveLength(1);
+  });
+
   it("starts a new conversation in the same run once it cannot resume the one kept, and says so", async () => {
     const session = await freshSession("unresumable", "codex");
     await session.submit("lose", "op-1");

@@ -67,6 +67,22 @@ describe("an item's start", () => {
     });
   });
 
+  it("shows a tool call's input only when it has one", () => {
+    const sections = (item: Record<string, unknown>) =>
+      (itemStartedCard(item)?.detail?.sections ?? []).map((s) => s.label);
+    expect(
+      sections({ type: "dynamicToolCall", id: "d-1", tool: "lookup" })
+    ).toEqual([]);
+    expect(
+      sections({
+        type: "dynamicToolCall",
+        id: "d-2",
+        tool: "lookup",
+        arguments: { q: "x" }
+      })
+    ).toEqual(["Input"]);
+  });
+
   it("names the agent tools by what they do", () => {
     expect(
       itemStartedCard({
