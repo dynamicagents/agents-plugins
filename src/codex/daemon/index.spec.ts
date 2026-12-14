@@ -138,7 +138,7 @@ describe("the home it renders", () => {
     return { fs, config: fs.text(`${HOME}/.codex/config.toml`)! };
   };
 
-  it("points the model at ChatGPT's backend through the placeholder host, approves everything, and turns off Codex's own question tool", async () => {
+  it("points the model at ChatGPT's backend through the placeholder host, approves everything, and leaves Codex's own tools at its defaults", async () => {
     const { config } = await rendered();
     const base = `http://${OPENAI_PLACEHOLDER_HOST}/backend-api`;
     expect(config).toContain(`model_provider = "chatgpt"`);
@@ -150,11 +150,10 @@ describe("the home it renders", () => {
     expect(config).toContain(
       `[model_providers.chatgpt]\nname = "ChatGPT"\nbase_url = "${base}/codex"\nwire_api = "responses"\nrequires_openai_auth = true`
     );
-    expect(config).toContain(
-      "[tools.experimental_request_user_input]\nenabled = false"
+    // Its question tool, sub-agents, sleep and goals keep Codex's defaults.
+    expect(config).not.toMatch(
+      /request_user_input|\[tools|\[agents\]|sleep_tool|goals/
     );
-    // Sub-agents, sleep and goals keep Codex's defaults.
-    expect(config).not.toMatch(/\[agents\]|sleep_tool|goals/);
   });
 
   it("offers the session's tools and the Definition's streamable servers, approved, and says which it leaves out", async () => {
@@ -518,7 +517,7 @@ describe("a turn", () => {
     ).toContainEqual({ kind: "answer", text: "second answer", lines: ["u-1"] });
   });
 
-  it("says a message sent to the person mid-turn at once, and never answers with it", () => {
+  it("says a message sent to the person mid-turn at once, logs it, and never answers with it", () => {
     const wire = connect();
     started(wire);
     wire.connection.input("go", "u-1");
@@ -536,7 +535,66 @@ describe("a turn", () => {
         }
       })
     ).toEqual([
-      { kind: "text", text: "**Which branch?**", key: "op-1:text:0" }
+      { kind: "text", text: "**Which branch?**", key: "op-1:text:0" },
+      {
+        kind: "log",
+        level: "info",
+        message: expect.stringMatching(/not recorded as a question/)
+      }
+    ]);
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-1", "completed")
+      })
+    ).toContainEqual({ kind: "answer", text: "", lines: ["u-1"] });
+  });
+
+  it("asks what Codex's own question tool asks, as ask_user would, and never answers with it", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("go", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    const asked = (questions: unknown, id = "call-1") =>
+      wire.say("item/completed", {
+        threadId: "th-1",
+        turnId: "t-1",
+        item: {
+          type: "agentMessage",
+          id,
+          text: "the questions, rendered",
+          phase: "final_answer",
+          delivery: "async",
+          questions
+        }
+      });
+    expect(
+      asked([
+        { title: "Which branch?", options: ["main", " ", "dev"] },
+        { title: "Which remote?", options: ["origin"] },
+        { title: " ", options: ["a", "b"] },
+        { title: "Anything else?", options: null }
+      ])
+    ).toEqual([
+      {
+        kind: "ask",
+        id: "codex:call-1",
+        ask: {
+          questions: [
+            {
+              question: "Which branch?",
+              options: [{ label: "main" }, { label: "dev" }]
+            },
+            { question: "Which remote? (suggested: origin)" },
+            { question: "Anything else?" }
+          ]
+        }
+      }
+    ]);
+    // Nothing worded to ask is said instead, as a message is.
+    expect(asked([{ title: "" }], "call-2")).toEqual([
+      { kind: "text", text: "the questions, rendered", key: "op-1:text:0" },
+      expect.objectContaining({ kind: "log" })
     ]);
     expect(
       wire.say("turn/completed", {
@@ -1269,6 +1327,33 @@ describe("the recorded app-server", () => {
       { kind: "line", id: input, state: "started" },
       { kind: "line", id: input, state: "completed" },
       { kind: "answer", text: capture.fake.reply, lines: [input] }
+    ]);
+  });
+
+  it("asks what the recorded run asked through Codex's own question tool", () => {
+    const lines = runs.question!;
+    const wire = connect();
+    started(
+      wire,
+      lines.find((line) => line.params?.threadId)!.params!.threadId
+    );
+    const signals = lines
+      .filter((line) => line.method === "item/completed")
+      .flatMap((line) => wire.read(line));
+    expect(signals.filter((signal) => signal.kind === "ask")).toEqual([
+      {
+        kind: "ask",
+        id: expect.stringMatching(/^codex:call_/),
+        ask: {
+          questions: [
+            {
+              question: "PROBE-QUESTION-MARK",
+              options: [{ label: "main" }, { label: "dev" }]
+            },
+            { question: "PROBE-QUESTION-MARK free" }
+          ]
+        }
+      }
     ]);
   });
 

@@ -9,6 +9,7 @@ import {
   type JsonValue
 } from "agents/harness/container/daemon";
 import type {
+  HarnessAsk,
   MemoryWrite,
   MemoryWriteResult
 } from "@dynamicagents/agents-core";
@@ -115,6 +116,12 @@ export type DriverSignal =
   | { kind: "text"; text: string; key: string }
   /** An entry of the run's transcript. */
   | { kind: "note"; note: NoteData }
+  /**
+   * The model asked the person, through a tool of the CLI's own that returns
+   * at once: the run's ask, as `ask_user` records one. `id` is unique in the
+   * session.
+   */
+  | { kind: "ask"; id: string; ask: HarnessAsk }
   | { kind: "log"; level: "info" | "warn" | "error"; message: string };
 
 /** One CLI, as {@link sessionAdapter} drives it. */
@@ -725,6 +732,9 @@ class LiveSession implements AdapterSession {
             note: signal.note,
             label: this.#options.driver.label
           });
+          break;
+        case "ask":
+          this.#emit({ kind: "ask", askId: signal.id, ask: signal.ask });
           break;
       }
     }

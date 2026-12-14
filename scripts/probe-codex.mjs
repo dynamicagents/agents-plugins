@@ -22,7 +22,8 @@
  *
  * Offline, one session runs: a plain run; an input steered in while a tool
  * runs; one sent while the answer streams; an abort with an input folded into
- * the turn; a request to remember, whose note syncs; an agent the root starts
+ * the turn; a message and a question through Codex's own tools, the question
+ * the run's ask; a request to remember, whose note syncs; an agent the root starts
  * and leaves working, then gives more work in the next run, and one it starts
  * before an abort; a new Definition version, which respawns Codex and compacts
  * so the new soul applies; `/compact`; and `/compact` sent while a tool runs,
@@ -83,7 +84,8 @@ const MARK = {
   instructions: "PROBE-INSTRUCTIONS-MARK",
   summary: "PROBE-SUMMARY",
   task: "PROBE-AGENT-TASK",
-  message: "PROBE-MESSAGE"
+  message: "PROBE-MESSAGE",
+  question: "PROBE-QUESTION-MARK"
 };
 /** The inputs, each naming what the fake does with it. */
 const SAY = {
@@ -96,6 +98,7 @@ const SAY = {
   folded: "PROBE-FOLDED: folded into the turn the abort stops.",
   remember: "PROBE-REMEMBER: remember that I take my tea black.",
   message: "PROBE-MESSAGE-ME: tell me something on the way.",
+  question: "PROBE-QUESTION: ask me which branch.",
   helper: "PROBE-HELPER: start an agent and answer at once.",
   followup: "PROBE-FOLLOWUP: give the agent more work.",
   helperAbort: "PROBE-HELPER-ABORT: start an agent, then run the long tool."
@@ -397,9 +400,11 @@ try {
       : "no model call"
   );
   check(
-    "Codex's own question tool is off, and its agents are on",
+    "Codex's own question tool and its agents are on",
     Boolean(first) &&
-      !surface.namespaces.some((ns) => /request_user_input/.test(ns)) &&
+      surface.namespaces.some((ns) =>
+        /^functions:.*\brequest_user_input_async\b/.test(ns)
+      ) &&
       surface.namespaces.some((ns) => ns.startsWith("collaboration:")),
     JSON.stringify(surface)
   );
@@ -493,6 +498,41 @@ try {
       texts(runs.message).includes(MARK.message) &&
         runs.message.outcome?.text === REPLY,
       describeRun(runs.message)
+    );
+
+    runs.question = await run(session, "question", SAY.question, undefined, [
+      {
+        fn: "request_user_input_async",
+        ns: "functions",
+        args: {
+          questions: [
+            { title: MARK.question, options: ["main", "dev"] },
+            { title: `${MARK.question} free` }
+          ]
+        }
+      }
+    ]);
+    checkRun("run that asks a question", runs.question);
+    check(
+      "a question Codex's own tool asks is the run's ask, said nowhere else, and the turn goes on to answer",
+      JSON.stringify(asks(runs.question).map((event) => event.ask)) ===
+        JSON.stringify([
+          {
+            questions: [
+              {
+                question: MARK.question,
+                options: [{ label: "main" }, { label: "dev" }]
+              },
+              { question: `${MARK.question} free` }
+            ]
+          }
+        ]) &&
+        !texts(runs.question).some((text) => text.includes(MARK.question)) &&
+        runs.question.outcome?.text === REPLY,
+      JSON.stringify({
+        asks: asks(runs.question),
+        run: describeRun(runs.question)
+      })
     );
 
     runs.remember = await run(session, "remember", SAY.remember, undefined, [
@@ -1099,6 +1139,10 @@ function texts(turn) {
   return said(turn)
     .filter((event) => event.kind === "text")
     .map((event) => event.text);
+}
+
+function asks(turn) {
+  return said(turn).filter((event) => event.kind === "ask");
 }
 
 function notes(turn) {

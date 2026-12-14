@@ -532,13 +532,18 @@ export abstract class HarnessSessionObject<
     return false;
   }
 
-  /** What the adapter said for the person or the transcript, in its run. */
+  /**
+   * What the adapter said in its run: for the person, for the transcript, or
+   * a question the CLI's own tool asked, recorded as {@link ask} records one.
+   */
   #said(operationId: string | null, value: unknown): boolean {
     const said = readSessionEvent(value);
     if (!said || operationId === null) return false;
     const runId = this.runs.op(operationId)?.runId;
     if (!runId || !this.runs.isRunning(runId)) return false;
-    if (said.kind === "text") {
+    if (said.kind === "ask") {
+      return this.runs.ask(runId, said.askId, said.ask);
+    } else if (said.kind === "text") {
       this.runs.text(runId, said.text, said.key);
     } else {
       this.runs.note(runId, {

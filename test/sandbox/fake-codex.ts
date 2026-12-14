@@ -35,7 +35,9 @@ import type { CliRecord, Holds, MemoryFs, TurnSeen } from "./fake-cli.js";
  * `remember`, `forget`, `keep`, `drop`, `lose`, `woken` and `crash` do what
  * they do there, `keep` and `drop` under `.codex/sessions`; `helper <name>`
  * starts an agent whose command is held until the spec releases `<name>`, and
- * `helper <name> <tool>` holds the root turn on `<tool>` meanwhile.
+ * `helper <name> <tool>` holds the root turn on `<tool>` meanwhile;
+ * `question` and `message` call Codex's own tools for the person, its
+ * question tool and its mid-turn message, each of which returns at once.
  */
 
 interface Line {
@@ -73,6 +75,12 @@ export function fakeCodexSpawn(
 ): SessionSpawn {
   return (command, on) => new FakeCodex(fs, record, holds, command, on);
 }
+
+/** What the `question` script asks through Codex's own question tool. */
+export const CODEX_QUESTIONS = [
+  { title: "Which branch?", options: ["main", "dev"] },
+  { title: "Anything else?", options: null }
+];
 
 /** Codex's own note-taking instructions, which it writes into the memory folder. */
 const NOTE_INSTRUCTIONS = "append a note under notes/";
@@ -246,6 +254,23 @@ class FakeCodex implements SessionProcess {
     if (verb === "keep" && name)
       await this.#fs.write(this.#stateFile(name), rest.join(" "));
     if (verb === "drop" && name) await this.#fs.rm(this.#stateFile(name));
+    if (verb === "question" || verb === "message") {
+      // As 0.177.4 put them on the wire, under the tool call's id.
+      const item = {
+        type: "agentMessage",
+        id: `call-${turn.id}`,
+        phase: "final_answer",
+        delivery: "async",
+        ...(verb === "question"
+          ? {
+              text: "Which branch?\n- main\n- dev\n\nAnything else?",
+              questions: CODEX_QUESTIONS
+            }
+          : { text: "**Should I keep going?**", questions: null })
+      };
+      this.#item("started", turn.id, item);
+      this.#item("completed", turn.id, item);
+    }
     if (verb === "helper" && name) this.#helper(turn, name);
     // `helper <name> <tool>` holds the root turn on `<tool>` too.
     const held =

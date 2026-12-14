@@ -171,7 +171,8 @@ await serveSandboxDaemon({ driver: claudeCodeDriver() });
 The driver is what is particular to one CLI: its command line, how it renders a Definition into a
 home, which of its memory files the identity keeps, and the connection it holds with each process. A
 connection turns a run's inputs, compactions and interrupts into what the process reads, and what the
-process writes into signals: a line started or finished, text, a card, the answer, the conversation's
+process writes into signals: a line started or finished, text, a card, a question asked through a
+tool of the CLI's own, which the object records as the run's ask, the answer, the conversation's
 id. It may keep state, so a protocol with a handshake or ids of its own (`/codex`'s JSON-RPC) fits as
 well as one of plain lines (`/claude-code`'s stream-json). The session adapter
 ([`daemon/session-adapter.ts`](./daemon/session-adapter.ts)) runs it: one process per session, kept

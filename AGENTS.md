@@ -306,10 +306,11 @@ probe reads and never prints.
 
 Offline, one session runs: a plain run; an input steered in while a tool runs; one sent
 while the answer streams; an abort with an input folded into the turn; a message Codex
-sends the person mid-turn; a request to remember, whose note syncs; an agent the model
-starts and leaves working, and one it starts before an abort; a new Definition version;
-and `/compact`. The session then moves to a new container twice, the second time with
-nothing new for Codex's memory, and a session whose conversation is gone starts anew.
+sends the person mid-turn, and a question its own tool asks; a request to remember,
+whose note syncs; an agent the model starts and leaves working, and one it starts
+before an abort; a new Definition version; and `/compact`. The session then moves to a
+new container twice, the second time with nothing new for Codex's memory, and a session
+whose conversation is gone starts anew.
 `--live` runs the plain run, the new version, the new container and the missing
 conversation.
 
@@ -317,12 +318,13 @@ conversation.
 
 - a line is not JSON-RPC, or a run does not end with the fake's reply;
 - the soul, the memory summary, a skill or the session's own tools do not reach the
-  model, Codex's own question tool is offered, or its agents are not;
+  model, or Codex's own question tool or its agents are not offered;
 - a steer is not folded into the running turn, an answer being streamed survives an
   input sent meanwhile, or an abort does not end the turn and leave Codex running and
   idle;
 - a message Codex sends the person mid-turn does not reach them as text, or becomes the
   answer;
+- a question Codex's own tool asks is not the run's ask, or is said as text;
 - a note the model writes does not reach the identity, or Codex's own files do;
 - an agent left working at the end of a run, or at an abort, is not stopped;
 - a new Definition version does not respawn Codex on the same conversation and compact

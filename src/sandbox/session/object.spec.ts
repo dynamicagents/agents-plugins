@@ -824,6 +824,52 @@ describe("only Claude Code", () => {
 
 describe("only Codex", () => {
   /**
+   * Codex's own question tool returns at once, as `ask_user` does, and the
+   * turn goes on: what it asked is the run's ask, recorded once.
+   */
+  it("records what Codex's own question tool asks as the run's ask, and says its mid-turn message", async () => {
+    const session = await freshSession("codex-asks", "codex");
+    await session.submit("question", "op-1");
+    expect(said(await ended(session))).toEqual([
+      { type: "run-start", operations: ["op-1"] },
+      {
+        type: "ask",
+        askId: expect.stringMatching(/^codex:call-/),
+        ask: {
+          questions: [
+            {
+              question: "Which branch?",
+              options: [{ label: "main" }, { label: "dev" }]
+            },
+            { question: "Anything else?" }
+          ]
+        }
+      },
+      {
+        type: "run-end",
+        operations: ["op-1"],
+        withdrawn: [],
+        outcome: { status: "done", text: "answer: question" }
+      }
+    ]);
+
+    await session.submit("message", "op-2");
+    expect(said(await ended(session, 2)).slice(-2)).toEqual([
+      {
+        type: "text",
+        text: "**Should I keep going?**",
+        key: expect.any(String)
+      },
+      {
+        type: "run-end",
+        operations: ["op-2"],
+        withdrawn: [],
+        outcome: { status: "done", text: "answer: message" }
+      }
+    ]);
+  });
+
+  /**
    * A `turn/start` while the final answer streams is folded into the turn,
    * which discards that answer and answers both: one answer, no text before it.
    */

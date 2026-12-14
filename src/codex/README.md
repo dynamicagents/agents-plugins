@@ -39,14 +39,23 @@ does send is declined at once.
 
 ## Asking the person
 
-Codex's own question tool is off (`[tools.experimental_request_user_input]`), so
-`ask_user`, from core's tool server, is the one way to ask: it ends the run as an ask
-the step agent records. MCP tools are deferred in Codex, and the server's
-instructions are what names `ask_user` to the model.
+The model has two ways to ask, and either one is the run's ask, which the step agent
+puts to the person at once. Each returns at once too, and the turn goes on.
 
-Codex also offers the model a tool that messages the person mid-turn without ending
-it, and no setting turns it off. Its message is said as text the moment it is sent,
-and is never the run's answer; a reply arrives as the next input.
+- **Codex's own question tool** (`request_user_input_async`), on as Codex ships it.
+  Its questions come back as a message carrying them, which the driver records as
+  `ask_user` would. Two options or more are a choice, and the person may type an
+  answer beside them; a single option is written into the question as a suggestion.
+- **`ask_user`, from core's tool server**, which also asks for approval of an artifact
+  and offers options with a description or an example. MCP tools are deferred in
+  Codex, and the server's instructions are what names `ask_user` to the model.
+
+Codex also offers the model a tool that messages the person mid-turn, and no setting
+turns it off. Its message is said as text the moment it is sent, and is never the
+run's answer or an ask; a reply arrives as the next input. Each is logged, so a
+question asked that way shows up there. Codex's other question tool, in the deferred
+`message_user` namespace, waits for a reply, and Codex refuses it outside Plan mode,
+which a session never enters.
 
 ## The Definition, around every run
 

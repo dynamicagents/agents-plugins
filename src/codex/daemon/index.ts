@@ -11,6 +11,7 @@
  * compacts; a compaction sent while a turn runs ends that turn; an interrupt
  * of the root turn does not reach a helper agent's.
  */
+import type { HarnessAsk, HarnessQuestion } from "@dynamicagents/agents-core";
 import type {
   ConnectionStart,
   DriverConnection,
@@ -194,11 +195,10 @@ function servers(prelude: RunPrelude): {
  * - `approval_policy = "never"` and `danger-full-access`: every command runs,
  *   bounded by the container and its egress, which is what `/claude-code`'s
  *   `bypassPermissions` is. A policy that asks would hold the run on a reply
- *   from the daemon, where no person is; the model asks through `ask_user`.
- * - Codex's own question tool is off, so `ask_user` is the one way to ask: its
- *   question would go to the daemon. Its sub-agents, sleep and goals keep
- *   Codex's defaults, and so does the tool that messages the person mid-turn,
- *   which no setting turns off: what it sends is said as it is sent.
+ *   from the daemon, where no person is.
+ * - Codex's own tools keep its defaults: its question tool, which returns at
+ *   once and is the run's ask as `ask_user` is; the tool that messages the
+ *   person mid-turn, whose message is said; sub-agents, sleep and goals.
  * - `harness` is core's tools at the session host. MCP tools are deferred, and
  *   the server's instructions are what names them to the model.
  */
@@ -231,10 +231,7 @@ async function render(
     `requires_openai_auth = true`,
     "",
     "[features]",
-    `memories = ${prelude.memory !== null}`,
-    "",
-    "[tools.experimental_request_user_input]",
-    "enabled = false"
+    `memories = ${prelude.memory !== null}`
   ];
   const mcp = [
     { name: "harness", url: `http://${SESSION_HOST}${SESSION_PATHS.tools}` },
@@ -967,16 +964,29 @@ class CodexConnection implements DriverConnection {
   }
 
   /**
-   * A message of the root thread. Commentary, and a message sent to the person
-   * mid-turn (`delivery: "async"`, the phase of an answer), reach the person as
-   * they are said; any other is what the turn would answer, until a later one
-   * takes its place, when it is said instead.
+   * A message of the root thread. One sent to the person mid-turn
+   * (`delivery: "async"`, the phase of an answer) is the run's ask when it
+   * carries questions, and is otherwise said, as commentary is. Any other is
+   * what the turn would answer, until a later one takes its place, when it is
+   * said instead.
    */
   #said(item: Item, turnId: string | undefined): DriverSignal[] {
+    const id = str(item.id);
+    const ask = item.delivery === "async" ? askOf(item.questions) : undefined;
+    if (id && ask) return [{ kind: "ask", id: `codex:${id}`, ask }];
     const text = str(item.text);
     if (!text) return [];
-    if (item.phase === "commentary" || item.delivery === "async" || !turnId)
-      return [this.#text(text)];
+    if (item.delivery === "async")
+      return [
+        this.#text(text),
+        {
+          kind: "log",
+          level: "info",
+          message:
+            "Codex messaged the person mid-turn: said, and not recorded as a question"
+        }
+      ];
+    if (item.phase === "commentary" || !turnId) return [this.#text(text)];
     const turn = this.#turnOf(turnId);
     const was = turn.answer;
     turn.answer = text;
@@ -1075,6 +1085,35 @@ function record(value: unknown): Record<string, unknown> {
 
 function str(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
+}
+
+/**
+ * The questions Codex's own tool asked (`request_user_input_async`), as core's
+ * `ask_user` takes them. Two options or more are a choice, beside which the
+ * gate always takes typed words, as Codex tells its model the person may; a
+ * single one is a suggestion, written into the question.
+ */
+function askOf(questions: unknown): HarnessAsk | undefined {
+  if (!Array.isArray(questions)) return undefined;
+  const asked: HarnessQuestion[] = [];
+  for (const q of questions as { title?: unknown; options?: unknown }[]) {
+    const title = str(q?.title)?.trim();
+    if (!title) continue;
+    const options = (Array.isArray(q.options) ? q.options : [])
+      .map((o) => str(o)?.trim())
+      .filter((o): o is string => !!o);
+    asked.push(
+      options.length > 1
+        ? { question: title, options: options.map((label) => ({ label })) }
+        : {
+            question:
+              options.length === 1
+                ? `${title} (suggested: ${options[0]})`
+                : title
+          }
+    );
+  }
+  return asked.length > 0 ? { questions: asked } : undefined;
 }
 
 async function readJson<T>(fs: SessionFs, path: string, absent: T): Promise<T> {
