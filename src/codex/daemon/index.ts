@@ -96,6 +96,18 @@ const OPTED_OUT = [
   "thread/sample/textDelta"
 ];
 
+/**
+ * The root's agent calls that give an agent work, a turn included. The rest
+ * (`wait`, `listAgents`, `closeAgent`, `interruptAgent`) only ask after one,
+ * and `sendMessage` starts no turn.
+ */
+const WORK_CALLS = new Set([
+  "spawnAgent",
+  "followupTask",
+  "sendInput",
+  "resumeAgent"
+]);
+
 /** Codex, as a session sandbox runs it. */
 export function codexDriver(options: CodexDriverOptions = {}): SessionDriver {
   // Moved, the conversations land outside `.codex/sessions`, which is all the
@@ -743,8 +755,15 @@ class CodexConnection implements DriverConnection {
           }
         ];
       }
-      case "item/started":
-        return root ? this.#itemStarted(record(params.item), params) : [];
+      case "item/started": {
+        const item = record(params.item);
+        // An agent given work may start on it before the item that says so completes.
+        const learnt =
+          root || this.#helpers.has(thread ?? "")
+            ? this.#learnHelpers(item)
+            : [];
+        return root ? [...learnt, ...this.#itemStarted(item, params)] : learnt;
+      }
       case "item/completed":
         return this.#itemCompleted(
           thread,
@@ -888,6 +907,11 @@ class CodexConnection implements DriverConnection {
     return card ? [...stopped, ...this.#noted(card)] : stopped;
   }
 
+  /**
+   * The agents an item names. One is the work of the run that last gave it
+   * some: its spawn, or a follow-up task, which Codex reports as the root's
+   * `interacted` activity. A report of how one is doing leaves it with that run.
+   */
   #learnHelpers(item: Item): DriverSignal[] {
     const run = this.#keys.run;
     const learnt: string[] = [];
@@ -895,8 +919,9 @@ class CodexConnection implements DriverConnection {
       const thread = str(item.agentThreadId);
       if (thread) {
         const known = this.#helpers.get(thread);
+        const given = item.kind === "started" || item.kind === "interacted";
         this.#helpers.set(thread, {
-          run: known ? known.run : run,
+          run: known && !given ? known.run : run,
           ...(known?.name ? { name: known.name } : {}),
           ...(str(item.agentPath) ? { name: str(item.agentPath) } : {})
         });
@@ -906,11 +931,14 @@ class CodexConnection implements DriverConnection {
       item.type === "collabAgentToolCall" &&
       Array.isArray(item.receiverThreadIds)
     ) {
-      for (const thread of item.receiverThreadIds)
-        if (typeof thread === "string" && !this.#helpers.has(thread)) {
-          this.#helpers.set(thread, { run });
-          learnt.push(thread);
-        }
+      const given = WORK_CALLS.has(str(item.tool) ?? "");
+      for (const thread of item.receiverThreadIds) {
+        if (typeof thread !== "string") continue;
+        const known = this.#helpers.get(thread);
+        if (known && !given) continue;
+        this.#helpers.set(thread, { ...known, run });
+        learnt.push(thread);
+      }
     }
     // Its turn may have started before the root named it.
     return learnt.flatMap((thread) => this.#stopIfLate(thread));
@@ -990,9 +1018,10 @@ class CodexConnection implements DriverConnection {
     return stopped;
   }
 
+  /** Each turn an input on its way starts is stopped, until none is on its way. */
   #interruptIfWanted(turn: string): void {
     if (!this.#interruptWanted || !this.#thread) return;
-    this.#interruptWanted = false;
+    if (this.#inFlight.size === 0) this.#interruptWanted = false;
     this.#interruptTurn(this.#thread, turn);
   }
 

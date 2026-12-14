@@ -26,8 +26,10 @@ for the next run.
 in a thread of its own, and an interrupt of the conversation's turn does not reach it,
 so an abort interrupts them too, and a run that ends with one still working stops it
 with a note naming it. Otherwise it would work outside any run, unrecorded, until the
-idle stop killed it. Their own work stays out of the transcript; the conversation's
-cards say what each was asked and what became of it.
+idle stop killed it. An agent is the work of the run that last gave it some, so one a
+later run gives a follow-up task works on it, while one that starts on its own is stopped.
+Their own work stays out of the transcript; the conversation's cards say what each was
+asked and what became of it.
 
 **Codex asks nothing of the daemon.** `approval_policy` is `never`, which means Codex
 runs every command without asking, not that it refuses: a policy that asks would hold

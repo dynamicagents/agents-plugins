@@ -800,6 +800,34 @@ describe("an interrupt", () => {
     ]);
   });
 
+  it("stops every turn the inputs on their way start, though the first names the turn it stopped", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("go", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.connection.input("and this", "u-2");
+    wire.connection.input("and that", "u-3");
+    wire.connection.interrupt();
+    const [, second, third] = wire.sent.filter(
+      (m) => m.method === "turn/start"
+    );
+    wire.read({ id: second!.id, result: { turn: turn("t-1") } });
+    wire.say("turn/completed", {
+      threadId: "th-1",
+      turn: turn("t-1", "interrupted")
+    });
+    wire.read({ id: third!.id, result: { turn: turn("t-2") } });
+    expect(
+      wire.sent
+        .filter((m) => m.method === "turn/interrupt")
+        .map((m) => m.params)
+    ).toEqual([
+      { threadId: "th-1", turnId: "t-1" },
+      { threadId: "th-1", turnId: "t-1" },
+      { threadId: "th-1", turnId: "t-2" }
+    ]);
+  });
+
   it("stops a turn whose id it learns afterwards", () => {
     const wire = connect();
     started(wire);
@@ -1034,6 +1062,104 @@ describe("agents the root starts", () => {
     expect(interrupts(wire)).toEqual([
       { threadId: "th-1", turnId: "t-1" },
       { threadId: "th-a", turnId: "t-a" }
+    ]);
+  });
+
+  it("leaves an agent to the run that gives it a follow-up, though its turn starts before that is said, and not to a report on one", () => {
+    const wire = withAgent();
+    wire.say("item/completed", {
+      threadId: "th-1",
+      turnId: "t-1",
+      item: {
+        type: "subAgentActivity",
+        id: "a-b",
+        agentThreadId: "th-b",
+        kind: "started"
+      }
+    });
+    wire.say("turn/completed", {
+      threadId: "th-a",
+      turn: turn("t-a", "completed")
+    });
+    wire.say("turn/completed", {
+      threadId: "th-1",
+      turn: turn("t-1", "completed")
+    });
+    wire.connection.ended();
+    wire.connection.input("follow up", "u-2");
+    wire.reply("turn/start", { turn: turn("t-2") }, "op-2");
+    // A follow-up task, as Codex reports it.
+    const interacted = {
+      type: "subAgentActivity",
+      id: "a-2",
+      agentThreadId: "th-a",
+      kind: "interacted"
+    };
+    wire.say(
+      "item/started",
+      { threadId: "th-1", turnId: "t-2", item: interacted },
+      "op-2"
+    );
+    wire.say("turn/started", { threadId: "th-a", turn: turn("t-a2") }, "op-2");
+    wire.say(
+      "item/completed",
+      { threadId: "th-1", turnId: "t-2", item: interacted },
+      "op-2"
+    );
+    // How an agent of the last run is doing.
+    wire.say(
+      "item/completed",
+      {
+        threadId: "th-1",
+        turnId: "t-2",
+        item: {
+          type: "subAgentActivity",
+          id: "a-3",
+          agentThreadId: "th-b",
+          kind: "completed"
+        }
+      },
+      "op-2"
+    );
+    wire.say("turn/started", { threadId: "th-b", turn: turn("t-b2") }, "op-2");
+    expect(interrupts(wire)).toEqual([{ threadId: "th-b", turnId: "t-b2" }]);
+  });
+
+  it("leaves an agent to the run whose call gives it work, and not to one that asks after it", () => {
+    const wire = withAgent();
+    wire.say("turn/completed", {
+      threadId: "th-1",
+      turn: turn("t-1", "completed")
+    });
+    wire.connection.ended();
+    wire.connection.input("again", "u-2");
+    wire.reply("turn/start", { turn: turn("t-2") }, "op-2");
+    const call = (tool: string) =>
+      wire.say(
+        "item/completed",
+        {
+          threadId: "th-1",
+          turnId: "t-2",
+          item: {
+            type: "collabAgentToolCall",
+            id: tool,
+            tool,
+            receiverThreadIds: ["th-a"]
+          }
+        },
+        "op-2"
+      );
+    call("wait");
+    wire.say("turn/started", { threadId: "th-a", turn: turn("t-a2") }, "op-2");
+    call("followupTask");
+    wire.say("turn/started", { threadId: "th-a", turn: turn("t-a3") }, "op-2");
+    expect(
+      interrupts(wire).filter(
+        (i) => (i as { threadId: string }).threadId === "th-a"
+      )
+    ).toEqual([
+      { threadId: "th-a", turnId: "t-a" },
+      { threadId: "th-a", turnId: "t-a2" }
     ]);
   });
 

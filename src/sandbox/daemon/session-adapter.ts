@@ -360,10 +360,10 @@ class LiveSession implements AdapterSession {
       // A compaction needs no new Definition, only a process to compact.
       const reuse = compaction && this.#process;
       // What the CLI wrote to memory since the last run ended goes back
-      // before the identity's is rendered over it.
-      if (!reuse) await this.#commitMemory();
+      // before the identity's is rendered over it, which waits until it has.
+      const committed = reuse ? true : await this.#commitMemory();
       const prelude = reuse ? this.#process!.prelude : await this.#pull();
-      if (!reuse) await this.#render(prelude);
+      if (!reuse) await this.#render(prelude, committed);
       if (this.#closed)
         run.end({ status: "unanswered", reason: "the session closed" });
       // One that never named its conversation could not bring it onto its
@@ -467,10 +467,20 @@ class LiveSession implements AdapterSession {
    * is left alone, so a CLI that watches its memory directory for changes sees
    * only real ones, and what {@link SessionDriver.memoryFiles} refuses is never
    * touched.
+   *
+   * Without `memory`, the memory the CLI wrote is not committed yet, so it is
+   * left as it is, and so is the version the next commit is made from.
    */
-  async #render(prelude: RunPrelude): Promise<void> {
+  async #render(prelude: RunPrelude, memory: boolean): Promise<void> {
     const fs = this.#options.fs;
     await this.#options.driver.render(prelude, this.#home, fs);
+    if (!memory) {
+      this.#context.log(
+        "warn",
+        "the identity's memory is not rendered this run, over what the CLI wrote and could not commit"
+      );
+      return;
+    }
     const dir = this.#options.driver.memoryDir(this.#home);
     const wanted = new Map<string, string>();
     for (const file of prelude.memory ?? []) {
@@ -501,11 +511,15 @@ class LiveSession implements AdapterSession {
     return this.#options.driver.memoryFiles?.(path) ?? true;
   }
 
-  /** Memory changed since the home last saw the identity's, back to it. */
-  async #commitMemory(): Promise<void> {
-    await this.#commitMemoryNow().catch((err: unknown) =>
-      this.#context.log("warn", `memory not committed: ${String(err)}`)
-    );
+  /** Memory changed since the home last saw the identity's, back to it: `false` if it could not be. */
+  async #commitMemory(): Promise<boolean> {
+    try {
+      await this.#commitMemoryNow();
+      return true;
+    } catch (err) {
+      this.#context.log("warn", `memory not committed: ${String(err)}`);
+      return false;
+    }
   }
 
   /** Each write on the version it was made from. */

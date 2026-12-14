@@ -23,11 +23,12 @@
  * Offline, one session runs: a plain run; an input steered in while a tool
  * runs; one sent while the answer streams; an abort with an input folded into
  * the turn; a request to remember, whose note syncs; an agent the root starts
- * and leaves working, and one it starts before an abort; a new Definition
- * version, which respawns Codex and compacts so the new soul applies;
- * `/compact`; and `/compact` sent while a tool runs, which Codex would compact
- * at once, interrupting the turn, were it not held until the turn ends. Then the session opens again on an empty disk from what the
- * adapter kept, as in a new container, and resumes; and a session whose
+ * and leaves working, then gives more work in the next run, and one it starts
+ * before an abort; a new Definition version, which respawns Codex and compacts
+ * so the new soul applies; `/compact`; and `/compact` sent while a tool runs,
+ * which Codex would compact at once, interrupting the turn, were it not held
+ * until the turn ends. Then the session opens again on an empty disk from what
+ * the adapter kept, as in a new container, and resumes; and a session whose
  * conversation is gone starts a new one, saying so. `--live` runs the plain
  * run, the new version, the new container and the missing conversation: the
  * rest is scripted by the fake.
@@ -96,6 +97,7 @@ const SAY = {
   remember: "PROBE-REMEMBER: remember that I take my tea black.",
   message: "PROBE-MESSAGE-ME: tell me something on the way.",
   helper: "PROBE-HELPER: start an agent and answer at once.",
+  followup: "PROBE-FOLLOWUP: give the agent more work.",
   helperAbort: "PROBE-HELPER-ABORT: start an agent, then run the long tool."
 };
 /** What the fake answers the late turn and the one after it. */
@@ -536,6 +538,42 @@ try {
         ) &&
         !notes(runs.helper).some((note) => note.text.includes("seq 60")),
       describeRun(runs.helper)
+    );
+
+    // The agent the last run left, given more work by this one.
+    const followed = deferred();
+    runs.followup = await run(
+      session,
+      "followup",
+      SAY.followup,
+      async (turn) => {
+        await turn.said(
+          (line) =>
+            line.method === "turn/completed" &&
+            line.params?.threadId === helperThreads[0]
+        );
+        followed.resolve();
+      },
+      [
+        {
+          fn: "followup_task",
+          ns: "collaboration",
+          args: {
+            target: helperThreads[0],
+            message: `${MARK.task}: answer again.`
+          }
+        },
+        { text: REPLY, hold: followed.promise }
+      ]
+    );
+    followed.resolve();
+    check(
+      "an agent an earlier run started works on a follow-up this run gives it",
+      runs.followup.outcome?.status === "done" &&
+        turnsOf(runs.followup, helperThreads[0]).at(-1)?.status ===
+          "completed" &&
+        !runs.followup.logs.some((log) => /outside its run/.test(log)),
+      describeRun(runs.followup)
     );
 
     runs.helperAbort = await run(

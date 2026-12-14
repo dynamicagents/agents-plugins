@@ -1059,6 +1059,36 @@ describe("only Codex", () => {
     ]);
   });
 
+  it("leaves what Codex wrote to memory between runs in place when it cannot be committed first, and commits it at the run's end", async () => {
+    const session = await freshSession("commit-refused", "codex");
+    await session.identity.configure({
+      memory: [
+        { path: "MEMORY.md", content: "old", writtenAt: 100, writtenBy: "x" }
+      ]
+    });
+    await session.submit("first", "op-1");
+    await ended(session);
+    const home = (await cli(session)).spawns[0]!.home;
+    const memory = `${home}/.codex/memories_v2`;
+    await session.stub.diskWrite(`${memory}/MEMORY.md`, "consolidated");
+    await session.stub.diskWrite(`${memory}/rollout_summaries/r1.md`, "r1");
+    await session.identity.failCommits(1);
+    await session.submit("second", "op-2");
+    await ended(session, 2);
+
+    expect(await session.stub.diskFile(`${memory}/MEMORY.md`)).toBe(
+      "consolidated"
+    );
+    expect(
+      await session.stub.diskFile(`${memory}/rollout_summaries/r1.md`)
+    ).toBe("r1");
+    expect(
+      (await session.identity.memory())
+        ?.map((file) => `${file.path}: ${file.content}`)
+        .sort()
+    ).toEqual(["MEMORY.md: consolidated", "rollout_summaries/r1.md: r1"]);
+  });
+
   it("keeps Codex's memory baseline through renders and containers, so only a changed folder consolidates", async () => {
     const session = await freshSession("baseline", "codex");
     await session.identity.configure({

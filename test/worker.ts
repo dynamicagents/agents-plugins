@@ -252,6 +252,7 @@ interface IdentityState {
  */
 export class TestIdentity extends Agent<Cloudflare.Env> {
   #failPushes = 0;
+  #failCommits = 0;
 
   #state(): IdentityState {
     return (
@@ -282,6 +283,10 @@ export class TestIdentity extends Agent<Cloudflare.Env> {
     session: string,
     writes: MemoryWrite[]
   ): Promise<MemoryWriteResult[]> {
+    if (this.#failCommits > 0) {
+      this.#failCommits -= 1;
+      throw new Error("the identity is down");
+    }
     this.#log("commits", { session, writes });
     const state = this.#state();
     if (state.memory === null)
@@ -323,6 +328,11 @@ export class TestIdentity extends Agent<Cloudflare.Env> {
   /** Refuse the next `n` pushes. */
   failPushes(n: number): void {
     this.#failPushes = n;
+  }
+
+  /** Refuse the next `n` memory commits. */
+  failCommits(n: number): void {
+    this.#failCommits = n;
   }
 
   /** What was logged under `key`, oldest first. */
