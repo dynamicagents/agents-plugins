@@ -53,9 +53,9 @@ describe("sandboxExec", () => {
   it("reaches the sandbox a sub-agent's runtime names", async () => {
     const { binding, sent } = sandboxes({ exitCode: 0 });
     await sandboxExec({ binding, sandboxName: () => "parent" })("true", {
-      runtime: { [SANDBOX_RUNTIME_KEY]: "caller|<worktree:o/r:1>" }
+      runtime: { [SANDBOX_RUNTIME_KEY]: "caller|<scratchpad>" }
     });
-    expect(sent[0]?.name).toBe("caller|<worktree:o/r:1>");
+    expect(sent[0]?.name).toBe("caller|<scratchpad>");
     expect(sent[0]?.options.cwd).toBe("/workspace");
   });
 

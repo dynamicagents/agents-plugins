@@ -3,14 +3,18 @@
 A container whose own disk is the checkout, driven from a Durable Object through `agents`'
 `ContainerHarness`.
 
-The object holds the durable record: sessions, operations, the transcript, and each CLI's resume
-files. It **dials** the daemon in the container, and the container never dials back. The files never
-cross into the object; inspecting them means asking the container. A container is disposable: it
-stops when idle, and the next start begins from a snapshot of its disk.
+The object holds the durable record: the harness's operations and what each CLI keeps to resume
+its conversation. It **dials** the daemon in the container, and the container never dials back. The
+checkout never crosses into the object; inspecting it means asking the container. A container is
+disposable: it stops when idle, and the next start begins from a snapshot of its disk.
 
 So a reset of the object touches none of what the container is doing. The container keeps running,
-and the object reattaches and replays what it missed. A container that dies settles its run as
-`container_lost`, and the run's session resumes in the next container.
+and the object reattaches and replays what it missed. A container that dies loses only its
+processes: the next one restores each session's state and resumes its conversation.
+
+A sandbox is one of two kinds. A **checkout sandbox**, per caller and repository, is a disk and a
+shell for other plugins' tools (`/computer`, `/repo-github`). A **session sandbox**, per identity and
+context, runs one agent CLI as a core harness session ([A session sandbox](#a-session-sandbox)).
 
 ## What `ContainerHarness` does not do, and how this closes it
 
@@ -21,12 +25,12 @@ one a spec here pins (`object.spec.ts`), over the real harness and the real daem
 | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | re-arms the container's inactivity timeout only in its lifecycle's `onStart` | starts the lifecycle in the constructor, so no RPC reaches the container without it. A wake that skipped it was measured stopping the container within seconds.                                                                                                                                        |
 | starts a container only for a prompt                                         | keeps the root session as a **control session** that the daemon answers without a CLI. `ensureRunning()` is a `control:wake` prompt on it.                                                                                                                                                             |
-| takes adapter options once per harness, and runs every turn in one directory | puts a **run header** on the prompt's first line (`header.ts`) with each run's mode, schema, effort, fork and `cwd`. The daemon takes it off before the CLI reads its stdin.                                                                                                                           |
-| refuses a session id it did not mint                                         | maps each run to the session it made (`createRun`)                                                                                                                                                                                                                                                     |
+| takes adapter options once per harness                                       | has the daemon pull each run's Definition and memory from the sandbox, over the session's own host ([`session/egress.ts`](./session/egress.ts)), so neither is stored with the operation.                                                                                                              |
+| keeps operations, and no run above them                                      | runs core's run ledger over them in a session sandbox, the harness's listener moving it in the same turn the frame commits                                                                                                                                                                             |
 | intercepts egress over HTTP only                                             | intercepts its rules' `https` hosts itself once per container, trusts the CA the runtime mounts after that call, and only then writes [`EGRESS_READY`](./constants.ts) with the container's runtime id. A CLI turn waits for that marker, and the alarm checks for new containers while a run is open. |
 | snapshots a container only when it stops it                                  | `checkpoint()` snapshots now and writes the harness's own record, so that is the next start. `seedFrom()` starts another sandbox of the class from it.                                                                                                                                                 |
 | stops with no hook                                                           | the sandbox's own idle stop **backs up every checkout to R2** (`DirectoryBackup`), then stops. A start on a new image, which drops the snapshot, restores each checkout from its backup.                                                                                                               |
-| settles an abort before the CLI has left                                     | `stopRun()` waits for no CLI to be left, plus one sync, before anything commits or stops                                                                                                                                                                                                               |
+| settles an abort before the CLI has left                                     | ends the run there, and drops what the CLI sends for it afterwards; the session adapter interrupts the CLI and the next run waits for it to wind down                                                                                                                                                  |
 
 ## The object
 
@@ -42,7 +46,7 @@ export class CodingSandbox extends SandboxObjectBase<Env> {
   protected sandboxConfig(): SandboxObjectConfig {
     return {
       label: "coding-sandbox",
-      adapter: "da-claude", // the adapter id the image's daemon serves
+      adapter: "claude-code", // the driver id the image's daemon serves
       instance: { vcpu: 2, memoryMib: 6144, diskMb: 8000 },
       egress: {
         entrypoint: this.ctx.exports.CodingEgress,
@@ -67,7 +71,6 @@ The RPCs:
 
 - `ensureRunning`, `exec` (always as the agent, through `setpriv` with no capabilities), and the file
   RPCs over `@cloudflare/sandbox`'s `Files`, confined to `/workspace`;
-- `createRun`, `submit`, `poll` (stored messages of one operation, each with a digest), `stopRun`;
 - `checkpoint`, `snapshotRecord`, `seedFrom`, `release`;
 - `noteCheckout`, `checkoutDir` (which starts no container and marks no use), `startInstall`,
   `advisories`, `reclaimIfIdle`;
@@ -84,6 +87,36 @@ a sandbox for a sub-agent reads it from there. `sandboxExec` is the shell other 
 `/repo-github`'s `exec`, `/scratch`'s — and runs each command as the agent, under `bash` and
 `timeout`.
 
+## A session sandbox
+
+`HarnessSessionObject` is a sandbox that is one context's core `HarnessSession`: a deployment
+subclasses it, or a CLI's own subclass of it such as `/claude-code`'s `ClaudeCodeSession`, and its
+step agent's `harness()` returns `sandboxHarness({ namespace, identity })`, which reaches each
+context's sandbox by `sessionSandboxName(identity, contextId)`, `identity` being the step agent's
+binding and name. Its RPCs are the session's: `submit`,
+`abort`, `ask`, `events` and `compact`; and what its container reaches through `sessionEgress`:
+`runPrelude`, `commitMemory`, `toolScope` and `readSessionFile`.
+
+**The ledger is core's.** Runs, their events and the push to the identity are `SessionRuns` and
+`SessionEventOutbox` from `@dynamicagents/agents-core/harness`, on the object's SQLite. Every input
+goes to the container as an operation of the same id, delivered to steer: the daemon folds one that
+arrives while a run works into it, and the session adapter writes it to the CLI's stdin. A wake every
+few seconds while a run is open delivers again and settles what a crash got between.
+
+**The scope is the object's.** The first submit records the context and the identity, and is refused
+unless the object's own name is that context's session for that identity. Core's tools, the prelude
+and memory the container reaches through `sessionEgress` are then that scope, by which sandbox the
+request came from, never by anything the request says. `sessionEgress` takes core's tool server
+(`createToolServer()` from `@dynamicagents/agents-core/mcp/server`), and answers on
+[`SESSION_HOST`](./constants.ts).
+
+**Reclaiming keeps the ledger.** `reclaimIfIdle` drops the container and the CLI's conversation, and
+keeps the runs, their events and the scope: the event numbers never restart under the identity's
+cursor. The next run starts a fresh conversation.
+
+`sessionConfig()` sets how long a session sits idle after a run before its conversation is compacted,
+and what a compaction keeps; `beforeRun()` runs as each run's prelude is read.
+
 ## Egress
 
 The container holds placeholders only. Each host it may reach is declared by the plugin that needs
@@ -91,7 +124,7 @@ it, as a `SandboxEgressRule`:
 
 - `http`: placeholder hosts, intercepted over plain HTTP, so nothing in the container terminates TLS;
 - `https`: real hosts, for a client that cannot be pointed elsewhere or whose URLs other tools read back (git's remotes), with the runtime's CA trusted;
-- `env`: the placeholders and base URLs its processes need, given to every `exec` and CLI turn;
+- `env`: the placeholders and base URLs its processes need, given to every `exec` and to the CLI;
 - `handle`: on the Worker side, swaps the placeholder for the real credential and forwards.
 
 `/sandbox` names no host. A consumer lists a class's rules once, and both the class's config and
@@ -125,16 +158,20 @@ not on its path. A handler that keeps state in the sandbox — a credential pool
 ## The image
 
 The daemon is `@dynamicagents/agents-plugins/sandbox/daemon`, which is Node-only. A consumer bundles it
-with its own CLI options from its own `node_modules`, so the daemon and the object speak one `agents`
+with a CLI's driver from its own `node_modules`, so the daemon and the object speak one `agents`
 version:
 
 ```ts
 import { serveSandboxDaemon } from "@dynamicagents/agents-plugins/sandbox/daemon";
+import { claudeCodeDriver } from "@dynamicagents/agents-plugins/claude-code/daemon";
 
-await serveSandboxDaemon({
-  cli: { id: "da-claude", stateDirs: [".claude/projects"], command, parser }
-});
+await serveSandboxDaemon({ driver: claudeCodeDriver() });
 ```
+
+The driver is what is particular to one CLI: its command line, the lines it reads and writes, and how
+it renders a Definition into a home. The session adapter
+([`daemon/session-adapter.ts`](./daemon/session-adapter.ts)) runs it: one process per session, kept
+between runs, with the state directories the driver names mirrored to the object.
 
 The image provides:
 
@@ -156,8 +193,8 @@ It launches the CLI without that capability. The capability grants nothing here;
 Linux refuses agent processes the daemon's `/proc/<pid>/environ` and `mem`, where the harness's
 token is. As root, the daemon would instead have the harness chown each session home, and chown
 follows a symlink the agent left there to the file it names. Each session's home lives under
-`/home/agent/.harness/sessions`, which the agent owns. A session writes its resume files there, so a
-lost container can resume it.
+`/home/agent/.harness/sessions`, which the agent owns. A session's CLI keeps its conversation there,
+and the daemon mirrors it, so a lost container can resume it.
 
 ## `wrangler.jsonc`
 

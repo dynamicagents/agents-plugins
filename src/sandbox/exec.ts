@@ -1,5 +1,5 @@
 import { humanMs } from "./format.js";
-import { SANDBOX_ROOT } from "./header.js";
+import { SANDBOX_ROOT } from "./workspace.js";
 import { sandboxNameFromRuntime } from "./name.js";
 
 /**

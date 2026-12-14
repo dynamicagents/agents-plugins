@@ -7,47 +7,48 @@
  *
  * It is the harness daemon with one adapter that wears two faces. The root
  * session is the object's control channel: it answers at once and starts no
- * CLI, which is how the object starts a container without spending a turn.
- * Every other session runs the CLI, each turn launched the way its run header
- * says and only once the object has prepared this container's egress.
+ * CLI, which is how the object starts a container without spending a run.
+ * Every other session is a session sandbox's, whose CLI the session adapter
+ * keeps running between runs (`./session-adapter.ts`), launched only once the
+ * object has prepared this container's egress.
  */
 import {
   CONTAINER_ENV,
   type ContainerAdapter
 } from "agents/harness/container/daemon";
 import {
-  cliAdapter,
   serveFromEnv,
-  type CliAdapterOptions,
-  type CliCommand,
-  type CliTurn,
   type DaemonServer
 } from "agents/harness/container/runtime";
 import { readFileSync } from "node:fs";
 import { AGENT_HOME, AGENT_UID } from "../agent-exec.js";
 import { EGRESS_READY, EGRESS_WAIT_MS } from "../constants.js";
-import { readRunHeader, SANDBOX_ROOT, type RunHeader } from "../header.js";
+import { SANDBOX_ROOT } from "../workspace.js";
 import { withControlSession } from "./composite.js";
+import { nodeSessionFs, nodeSessionSpawn, seedHome } from "./node.js";
+import { sessionAdapter, type SessionDriver } from "./session-adapter.js";
 
 export { withControlSession } from "./composite.js";
-
-/** One CLI turn, with its run header already taken off the prompt. */
-export type SandboxCliTurn = CliTurn & {
-  readonly header: RunHeader | undefined;
-};
+export {
+  sessionAdapter,
+  type DriverSignal,
+  type LineState,
+  type SessionAdapterOptions,
+  type SessionCommand,
+  type SessionDriver,
+  type SessionFs,
+  type SessionProcess,
+  type SessionSpawn
+} from "./session-adapter.js";
+export type { RunPrelude } from "../session/wire.js";
 
 export interface SandboxDaemonOptions {
   /**
-   * The CLI the sessions run. Everything a sandbox decides about how it runs —
-   * its user, its homes, its working directory, the wait for egress — is set
+   * The CLI the sessions run. Everything a sandbox decides about how it runs,
+   * its user, its homes, its working directory and the wait for egress, is set
    * here and may not be passed.
    */
-  readonly cli: Omit<
-    CliAdapterOptions,
-    "command" | "user" | "homes" | "skeleton" | "cwd"
-  > & {
-    readonly command: (turn: SandboxCliTurn) => CliCommand;
-  };
+  readonly driver: SessionDriver;
   /** The environment the daemon was started with. Default `process.env`. */
   readonly env?: NodeJS.ProcessEnv;
 }
@@ -72,7 +73,7 @@ const DROP_DAEMON_CAPABILITY = [
 ];
 
 /**
- * Wait for this container's egress, then run the CLI in the run's directory.
+ * Wait for this container's egress, then run the CLI in the workspace.
  *
  * `$1` is the runtime id the object writes into {@link EGRESS_READY} once it
  * has registered what the harness does not; a marker naming another runtime is
@@ -95,37 +96,40 @@ const LAUNCH = [
  */
 export const SESSION_SKELETON = "/etc/da/skel";
 
-/** The adapter a sandbox image serves. Exported for specs; an image calls {@link serveSandboxDaemon}. */
+/** Where each session's home is made. */
+const SESSION_HOMES = `${AGENT_HOME}/.harness/sessions`;
+
+/**
+ * The adapter a sandbox image serves. An image calls {@link serveSandboxDaemon}.
+ *
+ * Nothing is chowned: the daemon is already the agent (see
+ * `serveSandboxDaemon`), and a chown as root follows a symlink the agent left
+ * in a home to whatever file it names.
+ */
 export function sandboxAdapter(
   options: SandboxDaemonOptions,
   runtimeId: string
 ): ContainerAdapter {
-  const cli = cliAdapter({
-    ...options.cli,
-    // No `user`: the daemon is already the agent (see `serveSandboxDaemon`), so
-    // the adapter chowns nothing. Given one, it chowns each home as root, and
-    // chown follows a symlink the agent left there to whatever file it names.
-    homes: `${AGENT_HOME}/.harness/sessions`,
-    skeleton: SESSION_SKELETON,
-    command(turn) {
-      const { header, prompt } = readRunHeader(turn.prompt);
-      const inner = options.cli.command({ ...turn, prompt, header });
-      return {
-        ...inner,
-        argv: [
+  return withControlSession(
+    sessionAdapter({
+      driver: options.driver,
+      spawn: nodeSessionSpawn({
+        prefix: [
           ...DROP_DAEMON_CAPABILITY,
           "sh",
           "-c",
           LAUNCH,
           "sandbox-cli",
           runtimeId,
-          header?.cwd ?? SANDBOX_ROOT,
-          ...inner.argv
-        ]
-      };
-    }
-  });
-  return withControlSession(cli);
+          SANDBOX_ROOT
+        ],
+        cwd: SANDBOX_ROOT
+      }),
+      fs: nodeSessionFs,
+      homes: SESSION_HOMES,
+      seedHome: (home) => seedHome(SESSION_SKELETON, home, SESSION_HOMES)
+    })
+  );
 }
 
 /**

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * Does a Claude Code version work with this package's egress gateway and stream
- * parser? The check a version bump needs, run without a container.
+ * Does a Claude Code version work with this package's session driver, egress
+ * gateway and stream parser? The check a version bump needs, run without a
+ * container.
  *
  *   npm run probe:claude-code                   the registry's `latest`
  *   npm run probe:claude-code -- <version>      a version, or any dist-tag
@@ -10,32 +11,38 @@
  *   npm run probe:claude-code -- --keep         keep the temporary directory
  *
  * It stands in for the sandbox. The CLI is installed into a temporary
- * directory and launched with the command, stdin and environment the daemon's
- * `claudeCodeDaemonCli` gives a turn, and its lines are read by that same
- * adapter's parser. Its traffic goes to the placeholder host the daemon points
- * it at, over plain HTTP, through a local proxy standing in for the harness's
- * interception: every request goes through the real `sandboxEgress` and
- * `claudeCodeEgress`, leasing from a `credentialHost` pool, and on to a
- * fake Anthropic that streams a canned reply, or with `--live` to the real API
- * on `CLAUDE_CODE_OAUTH_TOKEN`. A session is
- * run once and resumed as a writer's warning turn is; a planning run — a
- * named schema under `plan`, as a run header asks — is forked under the default
- * mode, the way a plan is carried out; and finally a resume is asked for a
- * conversation that does not exist — which is what a host hits when the
- * container that held one is gone, and which must cost nothing.
+ * directory and run by the real session adapter and Claude Code driver, as an
+ * image's daemon runs it: one long-lived process per session, with the run's
+ * Definition rendered into the session's home. The prelude and memory come
+ * from a stand-in for the session host. The CLI's traffic goes to the
+ * placeholder hosts over plain HTTP, through a local proxy standing in for the
+ * platform's interception: Anthropic's through the real `sandboxEgress` and
+ * `claudeCodeEgress`, leasing from a `credentialHost` pool, on to a fake
+ * Anthropic or with `--live` to the real API on `CLAUDE_CODE_OAUTH_TOKEN`; and
+ * the session's own tools to a minimal MCP server.
+ *
+ * Offline, one session runs: a plain run; an input steered in while a tool
+ * runs; one sent while the answer streams; an abort with an input queued
+ * behind it; a new Definition version, which respawns the CLI on the same
+ * conversation; and `/compact`. Then the session opens again on an empty disk
+ * from what the adapter kept, as in a new container, and resumes; and a
+ * session whose conversation is gone makes no model call. `--live` runs the
+ * plain run, the new version, the new container and the missing conversation:
+ * the rest is scripted by the fake.
  *
  * A failed check exits 1. What differs from the recorded capture is reported
  * and is not a failure: it is what a reviewer reads before taking the bump.
  * `--record` writes the capture and the verified version, and only a passing,
  * offline run may: a live run's traffic depends on the account it ran on.
  *
- * What this cannot see is the container itself — the agent user, the
- * platform's interception of the placeholder host, a real 429's rotation.
- * AGENTS.md's "Updating Claude Code" says what covers those.
+ * What this cannot see is the container itself: the agent user, the
+ * platform's interception of the placeholder hosts, the daemon's own `fetch`
+ * to the session host, a real 429's rotation. AGENTS.md's "Updating Claude
+ * Code" says what covers those.
  *
  * Needs `npm` on the PATH, and reads `dist/`, so the npm script builds first.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -50,6 +57,7 @@ import http from "node:http";
 import { register } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -59,25 +67,33 @@ const PACKAGE = "@anthropic-ai/claude-code";
 const HOST = "api.anthropic.com";
 const REPLY = "probe-ok";
 const RUN_TIMEOUT_MS = 120_000;
-/** How long a stopped run gets before it is killed outright. */
-const KILL_GRACE_MS = 5_000;
-/**
- * A session launched with `--json-schema` answers through the CLI's
- * `StructuredOutput` tool, which the fake calls with this.
- */
-const SCHEMA = {
-  type: "object",
-  properties: { answer: { type: "string" } },
-  required: ["answer"],
-  additionalProperties: false
+/** How long the probe waits for something the CLI is expected to say. */
+const SAY_TIMEOUT_MS = 60_000;
+
+/** Text that, found in a request, says what reached the model. */
+const MARK = {
+  soul: "PROBE-SOUL-ONE",
+  newSoul: "PROBE-SOUL-TWO",
+  memory: "PROBE-MEMORY-MARK",
+  compact: "PROBE-COMPACT-MARK"
 };
-const STRUCTURED = { answer: REPLY };
-/** The tool `--json-schema` gives the model, by the name the CLI gives it. */
-const STRUCTURED_TOOL = "StructuredOutput";
+/** The inputs, each naming what the fake does with it. */
+const SAY = {
+  plain: `Reply with exactly: ${REPLY}`,
+  tool: "PROBE-TOOL: run the tool, then reply.",
+  steer: "PROBE-STEER: and this too.",
+  late: "PROBE-LATE: answer slowly.",
+  after: "PROBE-AFTER: one more thing.",
+  long: "PROBE-LONG: run the long tool.",
+  queued: "PROBE-QUEUED: this must never run."
+};
+/** What the fake answers the late turn and the one after it. */
+const ANSWERS = { late: "probe-late", after: "probe-after" };
+/** The session's own tool, which `alwaysLoad` must offer without a search. */
+const ASK_TOOL = "mcp__harness__ask_user";
 /**
- * A session id no transcript can be under: a fresh uuid, in a config directory
- * this run created. What a host's resume hits when the container that held the
- * conversation is gone.
+ * A conversation id no home holds: what a new container resumes when the
+ * conversation's files were never kept.
  */
 const UNKNOWN_SESSION = randomUUID();
 /** Carries a request's index through the gateway; removed before upstream. */
@@ -85,8 +101,8 @@ const PROBE_ID = "x-claude-code-probe-id";
 
 /**
  * Token counts the fake reports, each distinct and none zero. The result line
- * is read "total by construction" — a renamed field reads as zero rather than
- * failing — so the only way to see a rename is to know what should come back.
+ * is read "total by construction": a renamed field reads as zero rather than
+ * failing, so the only way to see a rename is to know what should come back.
  */
 const USAGE = {
   input_tokens: 11,
@@ -122,6 +138,7 @@ const record = flag("--record");
 const live = flag("--live");
 const keep = flag("--keep");
 const spec = args.find((arg) => !arg.startsWith("--"));
+const DEBUG = Boolean(process.env.PROBE_DEBUG);
 
 if (record && live) {
   fail(
@@ -135,25 +152,35 @@ if (!credential)
   fail("--live needs CLAUDE_CODE_OAUTH_TOKEN in the environment.");
 
 /**
- * The environment of every command the probe runs but the CLI: `npm`, whose
- * install runs the candidate's lifecycle scripts. The egress
- * holds the credential and nothing else here should — the CLI itself is given
- * only the placeholder, as in the container.
+ * The egress holds the credential and nothing else here does. The CLI inherits
+ * this process's environment, as it inherits the daemon's in a container, so
+ * whatever would let it reach Anthropic another way goes, and so does what
+ * would let it past the proxy.
  */
+for (const name of [
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CONFIG_DIR",
+  "NO_PROXY",
+  "no_proxy"
+])
+  delete process.env[name];
+/** The environment of every command the probe runs but the CLI: `npm`, whose install runs the candidate's lifecycle scripts. */
 const TOOL_ENV = { ...process.env };
-delete TOOL_ENV.CLAUDE_CODE_OAUTH_TOKEN;
 
 // --- the package under test, from dist/ ---------------------------------------
 
 /**
- * The daemon's cards reach core's `/artifacts`, whose other modules import
- * `cloudflare:workers` for classes nothing here constructs. Node cannot resolve
- * that scheme, so it resolves to empty classes. A name missing from this stub
- * fails the import loudly, naming the export.
+ * The driver's cards reach core's `/artifacts`, whose other modules import
+ * `cloudflare:*` for classes nothing here constructs. Node cannot resolve that
+ * scheme, so it resolves to empty classes. A name missing from this stub fails
+ * the import loudly, naming the export.
  */
 const CLOUDFLARE_STUB =
   "export class RpcTarget {} export class WorkerEntrypoint {} " +
-  "export class DurableObject {} export const env = {};";
+  "export class DurableObject {} export class EmailMessage {} " +
+  "export const env = {}; export const exports = {};";
 register(
   "data:text/javascript," +
     encodeURIComponent(
@@ -168,19 +195,22 @@ register(
 const dist = (file) =>
   import(pathToFileURL(path.join(root, "dist", file)).href);
 const { egressPlan, sandboxEgress } = await dist("sandbox/egress.js");
-const { claudeCodeDaemonCli } = await dist("claude-code/daemon/index.js");
+const { SESSION_HOST, SESSION_PATHS, COMPACT_INPUT, COMPACT_OPERATION_PREFIX } =
+  await dist("sandbox/constants.js");
+const { sessionAdapter } = await dist("sandbox/daemon/session-adapter.js");
+const { nodeSessionFs, nodeSessionSpawn } = await dist(
+  "sandbox/daemon/node.js"
+);
+const { readSessionEvent } = await dist("sandbox/session/wire.js");
+const { claudeCodeDriver } = await dist("claude-code/daemon/index.js");
 const { claudeCodeEgress, credentialHost } = await dist(
   "claude-code/egress.js"
 );
-const { ANTHROPIC_PLACEHOLDER_HOST, decodeRunEnd } = await dist(
-  "claude-code/harness-wire.js"
+const { ANTHROPIC_PLACEHOLDER_HOST, CREDENTIAL_PLACEHOLDER } = await dist(
+  "claude-code/placeholder.js"
 );
 const { parseStream } = await dist("claude-code/events.js");
-const { CREDENTIAL_PLACEHOLDER } = await dist("claude-code/placeholder.js");
 const { VERIFIED_CLAUDE_CODE_VERSION } = await dist("claude-code/verified.js");
-
-/** The daemon's adapter, which names the planning run's schema as a run header does. */
-const cli = claudeCodeDaemonCli({ id: "probe", schemas: { probe: SCHEMA } });
 
 // --- which version ------------------------------------------------------------
 
@@ -197,20 +227,59 @@ console.log(
 const tmp = realpathSync(
   mkdtempSync(path.join(os.tmpdir(), "claude-code-probe-"))
 );
-const home = path.join(tmp, "home");
+const homes = path.join(tmp, "homes");
 const work = path.join(tmp, "work");
-mkdirSync(home);
 mkdirSync(work);
 
 const checks = [];
 const check = (name, ok, detail) => checks.push({ name, ok, detail });
 
+/** Every request the CLI sent Anthropic's placeholder host, in order. */
+const requests = [];
+/** Every request outside the hosts the probe stands in for. */
+const refused = [];
+/** Paths the fake answered 404. */
+const unanswered = [];
+/** The JSON-RPC methods the session's tools were asked. */
+const toolCalls = [];
+/** What the CLI wrote and was written, process by process. */
+const spawns = [];
+/** The fake's late answer, held until the probe lets it finish. */
+const late = { streaming: deferred(), release: deferred() };
+/**
+ * What the fake answers the conversation's next model calls, in order, set by
+ * each run; the probe's reply once it runs out. Read off the conversation,
+ * it would be wrong: the CLI keeps a steered input as a system message at the
+ * end, and merges a later input into an earlier user message.
+ */
+let script = [];
+
+/** The run being read, whose lines and events the tee records. */
+let current;
+/** What the session host hands the next run. */
+let prelude = {
+  version: "v1",
+  definition: { soul: MARK.soul, skills: [], mcpServers: [] },
+  memory: [
+    {
+      path: "MEMORY.md",
+      content: `- ${MARK.memory}\n`,
+      writtenAt: 1,
+      writtenBy: "probe"
+    }
+  ]
+};
+
 try {
   const bin = install(version);
+  // The CLI inherits this process's environment, as it inherits the daemon's
+  // in a container, so it gets what a container's has and nothing of this
+  // machine's: an editor's variables change what the CLI sends. The driver's
+  // command names `claude`, as the image's PATH resolves it.
+  const PATH = `${path.dirname(bin)}${path.delimiter}${process.env.PATH}`;
+  for (const name of Object.keys(process.env)) delete process.env[name];
+  Object.assign(process.env, { PATH, TMPDIR: tmp });
 
-  const requests = [];
-  const refused = [];
-  const unanswered = [];
   const realFetch = globalThis.fetch;
   // The egress's upstream is the global `fetch`, as it is in a Worker. The
   // CLI's requests overlap, so each carries its index through the egress.
@@ -222,7 +291,7 @@ try {
     request.headers.delete(PROBE_ID);
     requests[id].upstream = Object.fromEntries(request.headers);
     if (live) return realFetch(request);
-    const answer = await fake(request);
+    const answer = await fake(request, requests[id]);
     if (answer.status === 404) unanswered.push(pathOf(request.url));
     return answer;
   };
@@ -247,106 +316,225 @@ try {
       [rule]
     );
 
-  const proxy = await listen(egress, requests, refused);
+  const proxy = await listen(egress);
   const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
 
-  const first = await runSession(bin, proxyUrl);
-  const second = first.sessionId
-    ? await runSession(bin, proxyUrl, { resume: first.sessionId })
-    : undefined;
-  // A planning run, as a host launches one: an answer as data, under `plan`.
-  const structured = await runSession(bin, proxyUrl, { plan: true });
-  // And the plan carried out: forked, under the mode that writes.
-  const forked = structured.sessionId
-    ? await runSession(bin, proxyUrl, {
-        resume: structured.sessionId,
-        fork: true
-      })
-    : undefined;
+  const adapter = sessionAdapter({
+    driver: claudeCodeDriver({
+      id: "probe",
+      env: {
+        HTTP_PROXY: proxyUrl,
+        http_proxy: proxyUrl,
+        // HTTPS too, though nothing should use it: a client that does reaches
+        // the proxy's `CONNECT` refusal and the report, not the network.
+        HTTPS_PROXY: proxyUrl,
+        https_proxy: proxyUrl,
+        TMPDIR: tmp
+      }
+    }),
+    spawn: tee(nodeSessionSpawn({ prefix: [], cwd: work })),
+    fs: nodeSessionFs,
+    fetch: sessionHost,
+    homes,
+    syncIntervalMs: 1_000
+  });
+
+  const kept = [];
+  const session = await open(adapter, "probe-session", [], kept);
+  const runs = {};
+
+  runs.plain = await run(session, "plain", SAY.plain);
+  checkRun("plain run", runs.plain);
+  const conversation = initOf(runs.plain)?.session_id;
+  const first = modelCalls(runs.plain);
+  check(
+    "the session's own tools are offered without a search, the soul and memory are sent",
+    first.length > 0 &&
+      first.every(
+        (r) =>
+          toolNames(r).includes(ASK_TOOL) &&
+          carries(r, MARK.soul) &&
+          carries(r, MARK.memory)
+      ),
+    `${first.length} model calls; tools: ${
+      first[0]
+        ? toolNames(first[0])
+            .filter((t) => t.startsWith("mcp__"))
+            .join(", ") || "none from MCP"
+        : "-"
+    }`
+  );
+
+  if (!live) {
+    runs.steered = await run(
+      session,
+      "steered",
+      SAY.tool,
+      async (turn) => {
+        await turn.said((line) => line.type === "assistant" && usesTool(line));
+        turn.steered = await session.steer(SAY.steer);
+      },
+      [{ tool: "for i in 1 2 3; do sleep 1; done" }]
+    );
+    checkRun("steered run", runs.steered, 2);
+    check(
+      "an input sent while a tool runs is folded into the turn",
+      runs.steered.steered === true &&
+        results(runs.steered).length === 1 &&
+        modelCalls(runs.steered).some((r) => carries(r, SAY.steer)) &&
+        settledLines(runs.steered, 2),
+      describeRun(runs.steered)
+    );
+
+    runs.late = await run(
+      session,
+      "late",
+      SAY.late,
+      async (turn) => {
+        await within(
+          late.streaming.promise,
+          "late: the fake was never asked for the late answer"
+        );
+        turn.steered = await session.steer(SAY.after);
+        await turn.said(
+          (line) =>
+            line.type === "command_lifecycle" && line.state === "queued",
+          2
+        );
+        late.release.resolve();
+      },
+      [{ late: true }, { text: ANSWERS.after }]
+    );
+    check(
+      "an input sent while the answer streams runs as a turn of its own, and the run waits for it",
+      runs.late.steered === true &&
+        results(runs.late).length === 2 &&
+        runs.late.outcome?.status === "done" &&
+        runs.late.outcome.text === ANSWERS.after &&
+        texts(runs.late).includes(ANSWERS.late) &&
+        settledLines(runs.late, 2),
+      describeRun(runs.late)
+    );
+
+    const exitsBefore = exits().length;
+    runs.interrupted = await run(
+      session,
+      "interrupted",
+      SAY.long,
+      async (turn) => {
+        await turn.said((line) => line.type === "assistant" && usesTool(line));
+        turn.steered = await session.steer(SAY.queued);
+        await turn.said(
+          (line) =>
+            line.type === "command_lifecycle" && line.state === "queued",
+          2
+        );
+        turn.abort();
+      },
+      // Not a standalone `sleep`, which the CLI refuses as a tool error
+      // before it runs, and the abort would then land on the answer.
+      [{ tool: "for i in $(seq 60); do sleep 1; done" }]
+    );
+    // Long enough for a queued line the interrupt left to start a turn.
+    await sleep(3_000);
+    const states = lineStates(runs.interrupted);
+    check(
+      "an abort ends the turn and cancels the input queued behind it, and the CLI lives",
+      runs.interrupted.outcome?.status === "unanswered" &&
+        runs.interrupted.outcome.reason === "aborted" &&
+        results(runs.interrupted).at(-1)?.terminal_reason === "aborted_tools" &&
+        states.length === 2 &&
+        states.every((state) => state === "cancelled") &&
+        !requests.some((r) => carries(r, SAY.queued)) &&
+        exits().length === exitsBefore,
+      describeRun(runs.interrupted)
+    );
+  }
+
+  prelude = {
+    version: "v2",
+    definition: { soul: MARK.newSoul, skills: [], mcpServers: [] },
+    memory: null,
+    compactInstructions: MARK.compact
+  };
+  runs.resumed = await run(session, "resumed", SAY.plain);
+  checkRun("run on a new Definition version", runs.resumed);
+  const resumedArgv = spawns.at(-1)?.argv ?? [];
+  const calls = modelCalls(runs.resumed);
+  check(
+    "a new Definition version respawns the CLI on its conversation, sending the new soul",
+    spawns.length === 2 &&
+      resumedArgv[resumedArgv.indexOf("--resume") + 1] === conversation &&
+      initOf(runs.resumed)?.session_id === conversation &&
+      calls.length > 0 &&
+      calls.every(
+        (r) =>
+          systemOf(r).includes(MARK.newSoul) && !systemOf(r).includes(MARK.soul)
+      ),
+    `spawns: ${spawns.length}; ${conversation} → ${initOf(runs.resumed)?.session_id}`
+  );
+
+  if (!live) {
+    runs.compacted = await run(session, "compacted", COMPACT_INPUT);
+    check(
+      "/compact runs on the same process, with the instructions the PreCompact hook prints",
+      runs.compacted.outcome?.status === "done" &&
+        spawns.length === 2 &&
+        settledLines(runs.compacted, 1) &&
+        requestsOf(runs.compacted).some((r) => carries(r, MARK.compact)),
+      describeRun(runs.compacted)
+    );
+  }
+
+  // A new container: a disk with nothing on it, and what the adapter kept.
+  await session.close();
+  rmSync(homes, { recursive: true, force: true });
+  const restored = await open(adapter, "probe-session", [...kept], kept);
+  runs.restored = await run(restored, "restored", SAY.plain);
+  checkRun("run in a new container", runs.restored);
+  check(
+    "a new container restores the conversation and resumes it",
+    initOf(runs.restored)?.session_id === conversation,
+    `${conversation} → ${initOf(runs.restored)?.session_id}`
+  );
+  await restored.close();
+
   // Last, and the count is taken before it: this one must make no model call,
   // and a request made after it could only be its own.
-  const calledBefore = requests.length;
-  const unresumable = await runSession(bin, proxyUrl, {
-    resume: UNKNOWN_SESSION
-  });
+  const callsBefore = requests.length;
+  const missing = await open(
+    adapter,
+    "probe-missing",
+    [{ kind: "state", values: { conversation: UNKNOWN_SESSION } }],
+    []
+  );
+  runs.unresumable = await run(missing, "unresumable", SAY.plain);
+  await missing.close();
   proxy.close();
 
-  checkRun("first run", first);
-  if (second) {
-    checkRun("resumed run", second);
-    check(
-      "the resumed run continues the same session",
-      second.sessionId === first.sessionId &&
-        second.result?.sessionId === first.sessionId,
-      `${first.sessionId} → ${second.sessionId}`
-    );
-  } else {
-    check("the resumed run ran", false, "the first run reported no session id");
-  }
   /**
-   * A planning run reads and edits nothing, and has nobody to approve its plan,
-   * so its answer has to come back through `StructuredOutput` under `plan` —
-   * a version that denied the tool there would leave a planner with no way to
-   * answer at all.
+   * A conversation that is not there. This has to stay cheap and legible,
+   * because it is what a new container meets when the files were never kept: a
+   * run that ends naming the reason, no model call, nothing spent. A version
+   * that started a fresh conversation instead would silently do unrelated work
+   * under "continue this", which is why this is a check and not a note.
    */
-  checkRun("planning run", structured, { structured: true });
+  const refusal = results(runs.unresumable)[0];
   check(
-    "the planning run starts in plan mode",
-    initOf(structured)?.permissionMode === "plan",
-    String(initOf(structured)?.permissionMode)
-  );
-  if (forked) {
-    checkRun("forked run", forked);
-    /**
-     * A fork is how a plan is carried out, and it is only worth anything if the
-     * plan's conversation stays whole — so the id has to be a new one rather
-     * than the original continuing under another name, and the mode the one
-     * that writes.
-     */
-    check(
-      "the forked run starts a session of its own",
-      Boolean(forked.sessionId) &&
-        forked.sessionId !== structured.sessionId &&
-        forked.result?.sessionId === forked.sessionId,
-      `${structured.sessionId} → ${forked.sessionId}`
-    );
-    check(
-      "and leaves plan mode for the mode that writes",
-      initOf(forked)?.permissionMode === "bypassPermissions",
-      String(initOf(forked)?.permissionMode)
-    );
-  } else {
-    check(
-      "the forked run ran",
-      false,
-      "the planning run reported no session id"
-    );
-  }
-  /**
-   * A resume of a conversation that is not there. This has to stay cheap and
-   * legible, because it is the fallback for every check a host skips: a
-   * `result` line naming the reason, no model call, nothing spent. A version
-   * that started a fresh session instead would silently do unrelated work under
-   * a caller's "continue this" — which is why this is a check and not a note.
-   */
-  check(
-    "a resume with nothing to resume says so on the result line",
-    unresumable.parsed.skipped === 0 &&
-      unresumable.result?.isError === true &&
-      (unresumable.result.errors?.length ?? 0) > 0,
+    "a resume with nothing to resume ends the run, saying why",
+    runs.unresumable.outcome?.status === "unanswered" &&
+      refusal?.is_error === true &&
+      (refusal.errors?.length ?? 0) > 0,
     JSON.stringify({
-      code: unresumable.code,
-      subtype: unresumable.result?.subtype,
-      errors: unresumable.result?.errors
+      outcome: runs.unresumable.outcome,
+      errors: refusal?.errors
     })
   );
   /**
    * **No model call**, rather than no request at all: the client still makes its
-   * own startup requests before it looks for the conversation. Nothing is
-   * inferred and nothing is billed, which is what makes a refused resume
-   * something a host can simply report and retry without one.
+   * own startup requests before it looks for the conversation.
    */
-  const afterRefusal = requests.slice(calledBefore);
+  const afterRefusal = requests.slice(callsBefore);
   check(
     "and makes no model call doing it",
     afterRefusal.every((r) => !r.path.startsWith("/v1/messages")),
@@ -379,22 +567,18 @@ try {
   const capture = {
     version,
     // What the fake answered, so a spec reading the runs knows what to expect.
-    fake: { reply: REPLY, usage: USAGE, structured: STRUCTURED },
+    fake: { reply: REPLY, answers: ANSWERS, usage: USAGE },
     requests: requests.map(({ method, path, headers }) => ({
       method,
       path,
       headers: normalizeHeaders(headers)
     })),
-    runs: {
-      first: normalizeLines(first.lines),
-      resumed: normalizeLines(second?.lines ?? []),
-      forked: normalizeLines(forked?.lines ?? []),
-      structured: normalizeLines(structured.lines),
-      unresumable: normalizeLines(unresumable.lines)
-    }
+    runs: Object.fromEntries(
+      Object.entries(runs).map(([name, r]) => [name, normalizeLines(r.lines)])
+    )
   };
 
-  report(capture, { refused, unanswered });
+  report(capture);
 
   const failed = checks.filter((c) => !c.ok);
   if (failed.length > 0) {
@@ -421,13 +605,287 @@ try {
     );
   }
 } catch (err) {
-  console.error(
-    `probe-claude-code: ${err instanceof Error ? err.message : err}`
-  );
+  console.error(`probe-claude-code: ${err instanceof Error ? err.stack : err}`);
   process.exitCode = 1;
 } finally {
+  for (const spawned of spawns) spawned.handle.kill(true);
   if (keep) console.log(`Kept ${tmp}.`);
   else rmSync(tmp, { recursive: true, force: true });
+  // A CLI's own children, or the proxy's sockets, must not hold the probe open.
+  setTimeout(() => process.exit(), 1_000).unref();
+}
+
+// --- the session --------------------------------------------------------------
+
+/** An adapter session, as the daemon opens one, keeping what it persists in `kept`. */
+function open(adapter, id, restore, kept) {
+  return adapter.open({
+    session: id,
+    settings: {},
+    restore,
+    emit: (event) => current?.events.push(event),
+    persist: (entries) => kept.push(...entries),
+    log: (level, message) => current?.logs.push(`${level}: ${message}`)
+  });
+}
+
+/**
+ * One run, as the daemon runs an operation. `during` acts on it while it is
+ * open: `said` waits for the CLI to say something, `abort` stops the run.
+ * `answers` are what the fake answers its model calls.
+ */
+async function run(session, label, input, during, answers = []) {
+  const controller = new AbortController();
+  script = [...answers];
+  const turn = {
+    label,
+    lines: [],
+    events: [],
+    logs: [],
+    requestsFrom: requests.length,
+    waiters: [],
+    abort: () => controller.abort(),
+    said(match, count = 1) {
+      return within(
+        new Promise((resolve) => {
+          const waiter = { match, count, resolve };
+          turn.waiters.push(waiter);
+          seen(turn, waiter);
+        }),
+        `${label}: the CLI never said what the probe waited for`
+      );
+    }
+  };
+  current = turn;
+  const outcome = session.run({
+    // The session's own compaction is known by its operation id, not its text.
+    operationId:
+      input === COMPACT_INPUT
+        ? `${COMPACT_OPERATION_PREFIX}${label}`
+        : `probe:${label}`,
+    input,
+    signal: controller.signal
+  });
+  try {
+    if (during) await during(turn);
+    turn.outcome = await within(
+      outcome,
+      `${label}: no outcome`,
+      RUN_TIMEOUT_MS
+    );
+  } catch (err) {
+    turn.outcome = { status: "probe-error", reason: String(err) };
+    controller.abort();
+  }
+  turn.requestsTo = requests.length;
+  console.log(`  ${label}: ${JSON.stringify(turn.outcome)}`);
+  return turn;
+}
+
+/** Resolve the waiters `turn`'s lines now satisfy. */
+function seen(turn, only) {
+  for (const waiter of only ? [only] : turn.waiters) {
+    const n = turn.lines.filter((line) => {
+      try {
+        return waiter.match(JSON.parse(line));
+      } catch {
+        return false;
+      }
+    }).length;
+    if (n >= waiter.count) waiter.resolve();
+  }
+}
+
+/** The spawn, with what crosses the process's stdin and stdout recorded. */
+function tee(spawn) {
+  return (command, on) => {
+    const spawned = { argv: [...command.argv], written: [], exit: undefined };
+    spawns.push(spawned);
+    const handle = spawn(command, {
+      line(text) {
+        if (current) {
+          current.lines.push(text);
+          seen(current);
+        }
+        on.line(text);
+      },
+      exit(code, stderr) {
+        spawned.exit = { code, stderr };
+        on.exit(code, stderr);
+      }
+    });
+    spawned.handle = handle;
+    return {
+      write(line) {
+        spawned.written.push(line);
+        handle.write(line);
+      },
+      kill(force) {
+        handle.kill(force);
+      }
+    };
+  };
+}
+
+function exits() {
+  return spawns.filter((s) => s.exit);
+}
+
+/** The session host, as the sandbox serves it to the daemon. */
+async function sessionHost(url, init) {
+  const request = new Request(url, init);
+  const { pathname } = new URL(request.url);
+  if (pathname === SESSION_PATHS.prelude && request.method === "GET")
+    return Response.json(prelude);
+  if (pathname === SESSION_PATHS.memory && request.method === "POST") {
+    const { writes } = await request.json();
+    return Response.json(
+      writes.map((w) => ({
+        path: w.path,
+        applied: true,
+        writtenAt: w.writtenAt
+      }))
+    );
+  }
+  return new Response(`nothing at ${pathname}`, { status: 404 });
+}
+
+// --- reading a run ------------------------------------------------------------
+
+function parsedLines(turn) {
+  return turn.lines.flatMap((line) => {
+    try {
+      return [JSON.parse(line)];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** A run's first `system`/`init` line. */
+function initOf(turn) {
+  return parsedLines(turn).find(
+    (line) => line.type === "system" && line.subtype === "init"
+  );
+}
+
+function results(turn) {
+  return parsedLines(turn).filter((line) => line.type === "result");
+}
+
+function usesTool(line) {
+  return (line.message?.content ?? []).some(
+    (block) => block.type === "tool_use"
+  );
+}
+
+/** Each line the adapter wrote, by its last reported state. */
+function lineStates(turn) {
+  const states = new Map();
+  for (const line of parsedLines(turn))
+    if (line.type === "command_lifecycle")
+      states.set(line.command_uuid, line.state);
+  return [...states.values()];
+}
+
+/** Whether `n` lines were written, and every one finished. */
+function settledLines(turn, n) {
+  const states = lineStates(turn);
+  return (
+    states.length === n &&
+    states.every((state) => state === "completed" || state === "cancelled")
+  );
+}
+
+/** What the run told the person on its way. */
+function texts(turn) {
+  return turn.events
+    .map((event) =>
+      event.type === "raw" ? readSessionEvent(event.value) : undefined
+    )
+    .filter((said) => said?.kind === "text")
+    .map((said) => said.text);
+}
+
+function requestsOf(turn) {
+  return requests.slice(turn.requestsFrom, turn.requestsTo);
+}
+
+/** The run's calls to the model in the main conversation: the ones that carry a soul. */
+function modelCalls(turn) {
+  return requestsOf(turn).filter(
+    (r) =>
+      r.path.startsWith("/v1/messages") &&
+      r.body?.stream === true &&
+      (carries(r, MARK.soul) || carries(r, MARK.newSoul))
+  );
+}
+
+function carries(request, text) {
+  return request.text?.includes(text) ?? false;
+}
+
+function systemOf(request) {
+  return JSON.stringify(request.body?.system ?? "");
+}
+
+function toolNames(request) {
+  return (request.body?.tools ?? []).map((tool) => tool.name);
+}
+
+function describeRun(turn) {
+  return JSON.stringify({
+    outcome: turn.outcome,
+    steered: turn.steered,
+    results: results(turn).map((r) => r.subtype),
+    lines: lineStates(turn),
+    texts: texts(turn),
+    logs: turn.logs
+  });
+}
+
+/** A run that answered with the fake's reply, having written `lines` lines. */
+function checkRun(label, turn, lines = 1) {
+  const parsed = parseStream(`${turn.lines.join("\n")}\n`);
+  check(
+    `${label}: every line parses`,
+    parsed.skipped === 0,
+    parsed.sample ? `first unrecognised: ${parsed.sample}` : ""
+  );
+  check(
+    `${label}: answered, every line it wrote finished`,
+    turn.outcome?.status === "done" && settledLines(turn, lines),
+    describeRun(turn)
+  );
+  if (live) return;
+  const result = parsed.events.findLast((e) => e.kind === "result")?.result;
+  check(
+    `${label}: the reply is the fake's`,
+    turn.outcome?.text === REPLY && result?.text === REPLY,
+    JSON.stringify(turn.outcome)
+  );
+  // Summed over the run's model calls, each of which the fake counts the same.
+  const calls = result?.numTurns ?? 0;
+  const usage = {
+    input: USAGE.input_tokens * calls,
+    output: USAGE.output_tokens * calls,
+    cacheRead: USAGE.cache_read_input_tokens * calls,
+    cacheWrite: USAGE.cache_creation_input_tokens * calls
+  };
+  check(
+    `${label}: usage, turns, duration and cost are read`,
+    Boolean(result) &&
+      JSON.stringify(result.usage) === JSON.stringify(usage) &&
+      result.numTurns > 0 &&
+      result.durationMs > 0 &&
+      result.costUsd > 0,
+    JSON.stringify({
+      usage: result?.usage,
+      turns: result?.numTurns,
+      ms: result?.durationMs,
+      cost: result?.costUsd
+    })
+  );
 }
 
 // --- steps --------------------------------------------------------------------
@@ -487,29 +945,44 @@ function install(target) {
 }
 
 /**
- * The harness's interception, as a proxy. The CLI sends the placeholder host's
- * requests here in absolute form, plain HTTP as in the container, and each is
- * handed to the egress at that URL; anything else, a `CONNECT` included, is
- * refused and named in the report, so the probe never reaches a host it does
- * not know about.
+ * The platform's interception, as a proxy. The CLI sends the placeholder
+ * hosts' requests here in absolute form, plain HTTP as in the container:
+ * Anthropic's to the egress, the session's tools to {@link tools}. Anything
+ * else, a `CONNECT` included, is refused and named in the report, so the probe
+ * never reaches a host it does not know about.
  */
-function listen(egress, requests, refused) {
+function listen(egress) {
   const proxy = http.createServer(async (req, res) => {
     const url = URL.canParse(req.url) ? new URL(req.url) : undefined;
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    if (url?.host === SESSION_HOST && url.pathname === SESSION_PATHS.tools) {
+      const answer = tools(req.method, body);
+      res.writeHead(answer.status, answer.headers);
+      res.end(answer.body);
+      return;
+    }
     if (url?.host !== ANTHROPIC_PLACEHOLDER_HOST) {
       refused.push(`${req.method} ${req.url}`);
       res.writeHead(403);
       res.end();
       return;
     }
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = Buffer.concat(chunks);
     const path = `${url.pathname}${url.search}`;
     // `proxy-connection` is this proxy's framing, which the container's
     // interception never sees.
     const { "proxy-connection": _, ...sent } = req.headers;
-    const id = requests.push({ method: req.method, path, headers: sent }) - 1;
+    const entry = { method: req.method, path, headers: sent };
+    if (path.startsWith("/v1/messages") && body.length > 0) {
+      entry.text = body.toString("utf8");
+      try {
+        entry.body = JSON.parse(entry.text);
+      } catch {
+        // Not JSON: the fake's 404 names it.
+      }
+    }
+    const id = requests.push(entry) - 1;
     const headers = new Headers({ [PROBE_ID]: String(id) });
     for (const [name, value] of Object.entries(req.headers)) {
       if (
@@ -561,174 +1034,75 @@ function listen(egress, requests, refused) {
 }
 
 /**
- * One turn, launched as the daemon launches it, and its lines read by the
- * daemon's parser — the session id it hands the next turn, and the outcome the
- * host decodes — as well as parsed whole, for what a line-by-line read hides.
+ * The session's own tools, as just enough of an MCP server over streamable
+ * HTTP for a client to list them: core's tool server answers here in a
+ * sandbox, and what matters to the probe is that the CLI offers them at once.
  */
-function runSession(bin, proxyUrl, { resume, fork, plan } = {}) {
-  const turn = {
-    operationId: `probe:${randomUUID()}`,
-    prompt: `Reply with exactly: ${REPLY}`,
-    settings: {},
-    state: resume ? { sessionId: resume } : {},
-    header: {
-      cwd: work,
-      ...(plan ? { mode: "plan", schema: "probe" } : {}),
-      ...(fork ? { fork: true } : {})
-    }
-  };
-  const launch = cli.command(turn);
-  if (launch.argv[0] !== "claude") {
-    throw new Error(
-      `the daemon's command no longer starts with \`claude\`: ${launch.argv.join(" ")}`
-    );
-  }
-  // HOME is the session's own, as in the sandbox: every run shares it, so the
-  // resume and the fork find the conversations under it.
-  const env = {
-    PATH: process.env.PATH,
-    HOME: home,
-    TMPDIR: tmp,
-    ...launch.env,
-    // HTTPS too, though nothing should use it: a client that does reaches the
-    // proxy's `CONNECT` refusal and the report, rather than the network.
-    HTTP_PROXY: proxyUrl,
-    http_proxy: proxyUrl,
-    HTTPS_PROXY: proxyUrl,
-    https_proxy: proxyUrl
-  };
-  return new Promise((resolve) => {
-    // A process group of its own, so a timeout reaches the CLI and whatever it
-    // started.
-    const child = spawn(bin, launch.argv.slice(1), {
-      cwd: work,
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-      detached: true
-    });
-    child.stdin.end(launch.stdin ?? "");
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk) => (stdout += chunk));
-    child.stderr.on("data", (chunk) => (stderr += chunk));
-    const signal = (name) => {
-      try {
-        process.kill(-child.pid, name);
-      } catch {
-        // Already gone.
-      }
-    };
-    const timers = [
-      setTimeout(() => {
-        stderr += `\nprobe: no exit after ${RUN_TIMEOUT_MS / 1000}s; stopped.`;
-        signal("SIGTERM");
-      }, RUN_TIMEOUT_MS),
-      setTimeout(() => signal("SIGKILL"), RUN_TIMEOUT_MS + KILL_GRACE_MS)
-    ];
-    child.on("error", (err) => {
-      stderr += `\nprobe: could not start the CLI: ${err.message}`;
-    });
-    child.on("close", (code) => {
-      for (const timer of timers) clearTimeout(timer);
-      const lines = stdout.split("\n").filter(Boolean);
-      const parser = cli.parser(turn);
-      let sessionId;
-      for (const line of lines) {
-        const update = parser.line(line);
-        if (update.state?.sessionId) sessionId = update.state.sessionId;
-      }
-      const outcome = parser.end({ code, stderr });
-      const end = decodeRunEnd(
-        outcome.status === "done" ? outcome.text : outcome.reason
-      );
-      resolve({
-        code,
-        stderr,
-        parsed: parseStream(`${lines.join("\n")}\n`),
-        result: end?.result,
-        sessionId,
-        lines
-      });
-    });
+function tools(method, body) {
+  const json = (value) => ({
+    status: 200,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(value)
   });
-}
-
-/** A run's `system`/`init` line, which names the mode it actually started in. */
-function initOf(run) {
-  for (const line of run.lines) {
-    try {
-      const parsed = JSON.parse(line);
-      if (parsed.type === "system" && parsed.subtype === "init") return parsed;
-    } catch {
-      // Not JSON: `checkRun` reports it.
-    }
+  if (method !== "POST") return { status: 405, headers: {}, body: "" };
+  let message;
+  try {
+    message = JSON.parse(body.toString("utf8"));
+  } catch {
+    return { status: 400, headers: {}, body: "" };
   }
-  return undefined;
-}
-
-function checkRun(label, run, { structured = false } = {}) {
-  check(
-    `${label}: the CLI exits 0`,
-    run.code === 0,
-    run.code === 0 ? "" : run.stderr.trim().slice(0, 500)
-  );
-  check(
-    `${label}: every line parses`,
-    run.parsed.skipped === 0,
-    run.parsed.sample ? `first unrecognised: ${run.parsed.sample}` : ""
-  );
-  const result = run.result;
-  check(
-    `${label}: a result is read`,
-    Boolean(result && !result.isError),
-    result ? `${result.subtype}` : "none"
-  );
-  if (!result || live) return;
-  if (structured) {
-    check(
-      `${label}: the answer is read as structured`,
-      JSON.stringify(result.structured) === JSON.stringify(STRUCTURED),
-      JSON.stringify(result.structured)
-    );
-  } else {
-    check(
-      `${label}: the reply is the fake's`,
-      result.text === REPLY,
-      JSON.stringify(result.text)
-    );
-  }
-  const usage = {
-    input: USAGE.input_tokens,
-    output: USAGE.output_tokens,
-    cacheRead: USAGE.cache_read_input_tokens,
-    cacheWrite: USAGE.cache_creation_input_tokens
-  };
-  check(
-    `${label}: usage, turns, duration and cost are read`,
-    JSON.stringify(result.usage) === JSON.stringify(usage) &&
-      result.numTurns > 0 &&
-      result.durationMs > 0 &&
-      result.costUsd > 0,
-    JSON.stringify({
-      usage: result.usage,
-      turns: result.numTurns,
-      ms: result.durationMs,
-      cost: result.costUsd
-    })
-  );
+  toolCalls.push(message.method);
+  if (message.id === undefined) return { status: 202, headers: {}, body: "" };
+  if (message.method === "initialize")
+    return json({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {
+        protocolVersion: message.params?.protocolVersion ?? "2025-06-18",
+        capabilities: { tools: {} },
+        serverInfo: { name: "harness", version: "probe" }
+      }
+    });
+  if (message.method === "tools/list")
+    return json({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {
+        tools: [
+          {
+            name: "ask_user",
+            description: "Ask the person a question and wait for the answer.",
+            inputSchema: {
+              type: "object",
+              properties: { question: { type: "string" } },
+              required: ["question"]
+            }
+          }
+        ]
+      }
+    });
+  return json({
+    jsonrpc: "2.0",
+    id: message.id,
+    error: { code: -32601, message: `the probe serves no ${message.method}` }
+  });
 }
 
 // --- the fake Anthropic -----------------------------------------------------------
 
-/** Just enough of the API for a one-turn session, and a 404 naming the rest. */
-async function fake(request) {
+/**
+ * Just enough of the API for the probe's turns, and a 404 naming the rest. A
+ * model call in the main conversation, the one that carries the soul, takes
+ * the next answer of the run's {@link script}.
+ */
+async function fake(request, entry) {
   const url = pathOf(request.url);
   if (request.method === "HEAD") return new Response(null, { status: 200 });
   if (url === "/v1/messages/count_tokens") {
     return Response.json({ input_tokens: USAGE.input_tokens });
   }
   if (url === "/v1/messages" && request.method === "POST") {
-    const body = await request.json();
+    const body = entry.body ?? (await request.json());
     const message = {
       id: "msg_probe",
       type: "message",
@@ -736,58 +1110,6 @@ async function fake(request) {
       model: body.model,
       stop_sequence: null
     };
-    const event = (type, data) =>
-      `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
-    const stream = (content, stopReason) =>
-      new Response(
-        event("message_start", {
-          message: {
-            ...message,
-            content: [],
-            stop_reason: null,
-            usage: { ...USAGE, output_tokens: 1 }
-          }
-        }) +
-          event("content_block_start", {
-            index: 0,
-            content_block: content.start
-          }) +
-          event("content_block_delta", { index: 0, delta: content.delta }) +
-          event("content_block_stop", { index: 0 }) +
-          event("message_delta", {
-            delta: { stop_reason: stopReason, stop_sequence: null },
-            usage: { output_tokens: USAGE.output_tokens }
-          }) +
-          event("message_stop", {}),
-        {
-          headers: {
-            "content-type": "text/event-stream",
-            "request-id": "req_probe"
-          }
-        }
-      );
-    // Asked for structured output and not yet given it: answer through the tool.
-    if (
-      body.stream &&
-      body.tools?.some((tool) => tool.name === STRUCTURED_TOOL) &&
-      !JSON.stringify(body.messages).includes('"tool_result"')
-    ) {
-      return stream(
-        {
-          start: {
-            type: "tool_use",
-            id: "toolu_probe",
-            name: STRUCTURED_TOOL,
-            input: {}
-          },
-          delta: {
-            type: "input_json_delta",
-            partial_json: JSON.stringify(STRUCTURED)
-          }
-        },
-        "tool_use"
-      );
-    }
     if (!body.stream) {
       return Response.json(
         {
@@ -799,13 +1121,36 @@ async function fake(request) {
         { headers: { "request-id": "req_probe" } }
       );
     }
-    return stream(
-      {
+    const main = carries(entry, MARK.soul) || carries(entry, MARK.newSoul);
+    const next = main ? script.shift() : undefined;
+    if (DEBUG)
+      console.error(
+        `fake: ${main ? "main" : "other"} call, ${JSON.stringify(next)}`
+      );
+    if (next?.tool)
+      return stream(message, {
+        start: { type: "tool_use", id: "toolu_probe", name: "Bash", input: {} },
+        delta: {
+          type: "input_json_delta",
+          partial_json: JSON.stringify({
+            command: next.tool,
+            description: "probe"
+          })
+        },
+        stop: "tool_use"
+      });
+    const reply = (text, hold) =>
+      stream(message, {
         start: { type: "text", text: "" },
-        delta: { type: "text_delta", text: REPLY }
-      },
-      "end_turn"
-    );
+        delta: { type: "text_delta", text },
+        stop: "end_turn",
+        hold
+      });
+    if (next?.late) {
+      late.streaming.resolve();
+      return reply(ANSWERS.late, late.release.promise);
+    }
+    return reply(next?.text ?? REPLY);
   }
   return Response.json(
     {
@@ -813,6 +1158,47 @@ async function fake(request) {
       error: { type: "not_found_error", message: "not in the probe's fake API" }
     },
     { status: 404 }
+  );
+}
+
+/** One content block as a message stream, held before the block ends when `hold` is given. */
+function stream(message, { start, delta, stop, hold }) {
+  const event = (type, data) =>
+    `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+  const head =
+    event("message_start", {
+      message: {
+        ...message,
+        content: [],
+        stop_reason: null,
+        usage: { ...USAGE, output_tokens: 1 }
+      }
+    }) +
+    event("content_block_start", { index: 0, content_block: start }) +
+    event("content_block_delta", { index: 0, delta });
+  const tail =
+    event("content_block_stop", { index: 0 }) +
+    event("message_delta", {
+      delta: { stop_reason: stop, stop_sequence: null },
+      usage: { output_tokens: USAGE.output_tokens }
+    }) +
+    event("message_stop", {});
+  const encoder = new TextEncoder();
+  return new Response(
+    new ReadableStream({
+      async start(controller) {
+        controller.enqueue(encoder.encode(head));
+        if (hold) await hold;
+        controller.enqueue(encoder.encode(tail));
+        controller.close();
+      }
+    }),
+    {
+      headers: {
+        "content-type": "text/event-stream",
+        "request-id": "req_probe"
+      }
+    }
   );
 }
 
@@ -835,8 +1221,8 @@ function normalizeHeaders(headers) {
 }
 
 /**
- * The run's lines, with this machine's temporary paths taken out — in the
- * spelling the CLI names a project directory with too, every character but a
+ * The run's lines, with this machine's temporary paths taken out, in the
+ * spelling the CLI names a project directory with too: every character but a
  * letter or a digit turned to `-`.
  */
 function normalizeLines(lines) {
@@ -880,7 +1266,7 @@ function shape(capture) {
   return { requests, lines };
 }
 
-function report(capture, { refused, unanswered }) {
+function report(capture) {
   console.log("\nChecks:");
   for (const c of checks) {
     console.log(
@@ -889,7 +1275,7 @@ function report(capture, { refused, unanswered }) {
   }
   if (refused.length > 0) {
     console.log(
-      `\nRefused, outside Anthropic: ${[...new Set(refused)].join(", ")}`
+      `\nRefused, outside the hosts the probe stands in for: ${[...new Set(refused)].join(", ")}`
     );
   }
   if (unanswered.length > 0) {
@@ -897,6 +1283,9 @@ function report(capture, { refused, unanswered }) {
       `\nAnswered 404 by the fake: ${[...new Set(unanswered)].join(", ")}`
     );
   }
+  console.log(
+    `\nThe session's tools were asked: ${[...new Set(toolCalls)].join(", ") || "nothing"}`
+  );
 
   if (!existsSync(CAPTURE)) {
     console.log("\nNo recorded capture to compare with.");
@@ -946,6 +1335,25 @@ function report(capture, { refused, unanswered }) {
       ? "  no difference"
       : changes.map((c) => `  ${c}`).join("\n")
   );
+}
+
+// --- small things ----------------------------------------------------------------
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+/** `promise`, or a rejection naming `what` after `ms`. */
+function within(promise, what, ms = SAY_TIMEOUT_MS) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(what)), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
 }
 
 function fail(message) {

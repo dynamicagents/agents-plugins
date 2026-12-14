@@ -428,6 +428,54 @@ describe("parseStream", () => {
     expect(skipped).toBe(0);
   });
 
+  /** What ends a session's run: each input line's state, by the id it was written under. */
+  it("reads an input line's state, and skips a state it does not know", () => {
+    const { events, skipped } = parseStream(
+      line({
+        type: "command_lifecycle",
+        command_uuid: "u-1",
+        state: "queued"
+      }) +
+        line({
+          type: "command_lifecycle",
+          command_uuid: "u-1",
+          state: "cancelled"
+        }) +
+        line({
+          type: "command_lifecycle",
+          command_uuid: "u-1",
+          state: "paused"
+        })
+    );
+    expect(events).toEqual([
+      { kind: "lifecycle", id: "u-1", state: "queued" },
+      { kind: "lifecycle", id: "u-1", state: "cancelled" }
+    ]);
+    expect(skipped).toBe(1);
+  });
+
+  it("reads a control response as its request's success or its error", () => {
+    const { events } = parseStream(
+      line({
+        type: "control_response",
+        response: {
+          subtype: "success",
+          request_id: "int-1",
+          response: { still_queued: [], cancelled: ["u-2"] }
+        }
+      }) +
+        line({
+          type: "control_response",
+          response: { subtype: "error", request_id: "int-2", error: "busy" }
+        })
+    );
+    expect(events).toEqual([
+      { kind: "control", requestId: "int-1", ok: true },
+      { kind: "control", requestId: "int-2", ok: false, error: "busy" }
+    ]);
+    expect(toProgress(events, 0)).toEqual([]);
+  });
+
   /**
    * The subtype that spent a release inside "informational", saying nothing
    * while every session in the deployment was refused every write.
@@ -883,21 +931,35 @@ describe("a session launched with a JSON Schema", () => {
 
 /**
  * The verified version's own runs, recorded by the probe against a fake API
- * whose reply and token counts are in the capture beside them. The parser reads
- * a result "total by construction" — a renamed field reads as zero rather than
- * failing — so knowing what the counts should be is what makes a rename visible.
+ * whose replies and token counts are in the capture beside them. The parser
+ * reads a result "total by construction": a renamed field reads as zero rather
+ * than failing, so knowing what the counts should be is what makes a rename
+ * visible. A run is what the session adapter makes of it, so each one's lines
+ * are also what it ends a run on.
  */
 describe("the verified version's recorded runs", () => {
   const runs = Object.entries(capture.runs);
   /**
-   * The one recorded run that is meant to fail: a `--resume` naming a
-   * conversation the config directory does not hold. It answers none of the
-   * questions below about a reply or its cost, and answers one of its own.
+   * The one recorded run that never starts: a `--resume` naming a
+   * conversation the home does not hold, which the CLI refuses before it reads
+   * a line.
    */
   const REFUSED = "unresumable";
-  const answered = runs.filter(([run]) => run !== REFUSED);
+  /** The runs that end on the fake's reply. */
+  const REPLIED = ["plain", "steered", "resumed", "restored"] as const;
   const parse = (lines: string[]) =>
     parseStream(lines.map((l) => `${l}\n`).join(""));
+  const results = (lines: string[]) =>
+    parse(lines).events.flatMap((event) =>
+      event.kind === "result" ? [event.result] : []
+    );
+  /** Each line the adapter wrote, by the last state the CLI gave it. */
+  const states = (lines: string[]) => {
+    const last = new Map<string, string>();
+    for (const event of parse(lines).events)
+      if (event.kind === "lifecycle") last.set(event.id, event.state);
+    return [...last.values()];
+  };
 
   /** The two are written together; a partial record or a merge can part them. */
   it("are the verified version's", () => {
@@ -910,41 +972,64 @@ describe("the verified version's recorded runs", () => {
     expect(parsed.sample).toBeUndefined();
   });
 
-  /**
-   * What a host has to report as "not resumable" rather than as a failed
-   * session: the run cost nothing, so the only thing to pass on is this.
-   */
-  it("reads the refused resume's reason off its result line", () => {
-    const { events } = parse(capture.runs[REFUSED]);
-    const result = events.find((event) => event.kind === "result");
-
-    expect(result?.kind === "result" && result.result.isError).toBe(true);
-    expect(
-      result?.kind === "result" && result.result.errors?.length
-    ).toBeGreaterThan(0);
-  });
-
-  it.each(answered)(
-    "reads the %s run's result, counts included",
-    (run, lines) => {
-      const { events } = parse(lines);
-      const result = events.find((event) => event.kind === "result");
-      const { usage, reply, structured } = capture.fake;
-
-      expect(result?.kind === "result" && result.result).toMatchObject({
-        isError: false,
-        // The structured run answers through `StructuredOutput`, and its text is
-        // that answer as JSON.
-        ...(run === "structured"
-          ? { structured, text: JSON.stringify(structured) }
-          : { text: reply }),
-        usage: {
-          input: usage.input_tokens,
-          output: usage.output_tokens,
-          cacheRead: usage.cache_read_input_tokens,
-          cacheWrite: usage.cache_creation_input_tokens
-        }
-      });
+  it.each(runs.filter(([run]) => run !== REFUSED))(
+    "finishes every line the %s run wrote, which is what ends a run",
+    (_, lines) => {
+      const finished = states(lines);
+      expect(finished.length).toBeGreaterThan(0);
+      for (const state of finished)
+        expect(["completed", "cancelled"]).toContain(state);
     }
   );
+
+  /**
+   * What a session reports as a run that ended unanswered, saying why: the run
+   * cost nothing, so the only thing to pass on is this.
+   */
+  it("reads the refused resume's reason off its result line", () => {
+    const [result] = results(capture.runs[REFUSED]);
+    expect(result?.isError).toBe(true);
+    expect(result?.errors?.length).toBeGreaterThan(0);
+  });
+
+  it.each(REPLIED)("reads the %s run's result, counts included", (run) => {
+    const result = results(capture.runs[run]).at(-1);
+    const { usage, reply } = capture.fake;
+    // Summed over the run's model calls, each of which the fake counts the same.
+    const calls = result?.numTurns ?? 0;
+    expect(calls).toBeGreaterThan(0);
+    expect(result).toMatchObject({
+      isError: false,
+      text: reply,
+      usage: {
+        input: usage.input_tokens * calls,
+        output: usage.output_tokens * calls,
+        cacheRead: usage.cache_read_input_tokens * calls,
+        cacheWrite: usage.cache_creation_input_tokens * calls
+      }
+    });
+  });
+
+  it("answers an input steered in as the answer streamed as a turn of its own", () => {
+    expect(results(capture.runs.late).map((result) => result.text)).toEqual([
+      capture.fake.answers.late,
+      capture.fake.answers.after
+    ]);
+  });
+
+  it("ends an interrupted turn as an error, with every line it wrote cancelled", () => {
+    expect(results(capture.runs.interrupted)).toMatchObject([
+      { subtype: "error_during_execution", isError: true }
+    ]);
+    expect(states(capture.runs.interrupted)).toEqual([
+      "cancelled",
+      "cancelled"
+    ]);
+  });
+
+  it("answers a compaction with a result of its own", () => {
+    expect(results(capture.runs.compacted)).toMatchObject([
+      { subtype: "success", isError: false }
+    ]);
+  });
 });

@@ -1,22 +1,41 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import {
-  echoAdapter,
-  type ContainerAdapter
-} from "agents/harness/container/daemon";
+import { Agent } from "agents";
+import { echoAdapter } from "agents/harness/container/daemon";
 import type { EgressRoute } from "agents/harness/container";
+import type {
+  Definition,
+  HarnessEvent,
+  HarnessSnapshot,
+  MemoryFile,
+  MemoryWrite,
+  MemoryWriteResult
+} from "@dynamicagents/agents-core";
 import {
   DEFAULT_INSTALL_PLAN,
+  HarnessSessionObject,
   SandboxObjectBase,
-  readRunHeader,
+  SESSION_HOST,
   sandboxEgress,
-  type RunHeader,
+  sessionEgress,
+  type HarnessSessionConfig,
   type SandboxEgressRule,
-  type SandboxObjectConfig
+  type SandboxObjectConfig,
+  type SessionToolServer
 } from "../src/sandbox/index.js";
 // Its own module, not the barrel: that brings core and Think into this Worker.
 import { githubSandboxEgress } from "../src/repo-github/sandbox-egress.js";
 import { withControlSession } from "../src/sandbox/daemon/composite.js";
+import { sessionAdapter } from "../src/sandbox/daemon/session-adapter.js";
+import { claudeCodeDriver } from "../src/claude-code/daemon/index.js";
 import { containerFor, fakeOf } from "./sandbox/fake-container.js";
+import { TEST_DEFINITION } from "./sandbox/definition.js";
+import {
+  emptyRecord,
+  fakeClaudeSpawn,
+  Holds,
+  MemoryFs,
+  type CliRecord
+} from "./sandbox/fake-claude.js";
 
 /**
  * The Worker under test.
@@ -26,33 +45,6 @@ import { containerFor, fakeOf } from "./sandbox/fake-container.js";
  * sandboxes are here because `/sandbox` ships a Durable Object base class, so
  * the only way to exercise it is to bind a subclass, over a fake container.
  */
-
-/** Each operation's run header, as the daemon took it off its prompt. */
-const headers = new Map<string, RunHeader | null>();
-
-/** `adapter` as the image's daemon serves a CLI: the run header off the prompt first. */
-function headerless(adapter: ContainerAdapter): ContainerAdapter {
-  return {
-    ...adapter,
-    async open(context) {
-      const session = await adapter.open(context);
-      return {
-        ...session,
-        run(turn) {
-          const text =
-            typeof turn.input === "string"
-              ? turn.input
-              : turn.input
-                  .map((part) => (part.type === "text" ? part.text : ""))
-                  .join("");
-          const { header, prompt } = readRunHeader(text);
-          headers.set(turn.operationId, header ?? null);
-          return session.run({ ...turn, input: prompt });
-        }
-      };
-    }
-  };
-}
 
 /** Released by {@link TestSandboxDO.freeExec}. */
 let held: (() => void) | undefined;
@@ -64,10 +56,7 @@ let held: (() => void) | undefined;
  */
 export class TestSandboxDO extends SandboxObjectBase {
   protected override containerFor(ctx: DurableObjectState): Container {
-    return containerFor(
-      ctx.id,
-      withControlSession(headerless(echoAdapter))
-    ).asContainer();
+    return containerFor(ctx.id, withControlSession(echoAdapter)).asContainer();
   }
 
   protected sandboxConfig(): SandboxObjectConfig {
@@ -152,11 +141,6 @@ export class TestSandboxDO extends SandboxObjectBase {
     held?.();
   }
 
-  /** The run header the daemon took off `operationId`'s prompt. */
-  headerOf(operationId: string): RunHeader | null {
-    return headers.get(operationId) ?? null;
-  }
-
   crash(): Promise<void> {
     return fakeOf(this.ctx.id).crash();
   }
@@ -192,8 +176,39 @@ const GITHUB_RULE = githubSandboxEgress({
   push: { repos: ["dynamicagents/plugins"], branches: ["coding/*"] }
 });
 
+/**
+ * Core's tool server as a session's egress hands it the scope: answers with
+ * the scope it was given, or with a file read through it (`?read=<path>`, at
+ * most 64 bytes).
+ */
+const TEST_TOOLS: SessionToolServer = {
+  async fetch(request, _env, scope) {
+    const read = new URL(request.url).searchParams.get("read");
+    if (read !== null) {
+      const file = await scope.readFile!(read, 64);
+      return Response.json(
+        file.ok
+          ? { ok: true, text: new TextDecoder().decode(file.bytes) }
+          : file
+      );
+    }
+    return Response.json({
+      agent: scope.agent,
+      contextId: scope.contextId,
+      files: scope.readFile !== undefined
+    });
+  }
+};
+
+/** A session's own host, as a session sandbox carries it. */
+const SESSION_RULE = sessionEgress({ toolServer: TEST_TOOLS });
+
 /** The rules the test entrypoint serves: every rule a test sandbox may carry. */
-const TEST_RULES: readonly SandboxEgressRule[] = [PROBE_RULE, GITHUB_RULE];
+const TEST_RULES: readonly SandboxEgressRule[] = [
+  PROBE_RULE,
+  GITHUB_RULE,
+  SESSION_RULE
+];
 
 /** The same, carrying {@link PROBE_RULE}. */
 export class TestSandboxHttpsDO extends TestSandboxDO {
@@ -214,6 +229,259 @@ export class TestSandboxGitDO extends TestSandboxDO {
 
   protected override rules(): SandboxEgressRule[] {
     return [GITHUB_RULE];
+  }
+}
+
+interface IdentityState {
+  version: string;
+  definition: Definition;
+  memory: MemoryFile[] | null;
+}
+
+/**
+ * The identity a session works for, as core's `HarnessIdentity` and its event
+ * sink: a Definition and memory a spec sets, and a record of every push and
+ * commit. An `Agent`, because a session reaches its `reportTo` by
+ * `getAgentByName`.
+ */
+export class TestIdentity extends Agent<Cloudflare.Env> {
+  #failPushes = 0;
+
+  #state(): IdentityState {
+    return (
+      this.ctx.storage.kv.get<IdentityState>("identity") ?? {
+        version: "v1",
+        definition: TEST_DEFINITION,
+        memory: []
+      }
+    );
+  }
+
+  configure(state: Partial<IdentityState>): void {
+    this.ctx.storage.kv.put("identity", { ...this.#state(), ...state });
+  }
+
+  async harnessSnapshot(known?: string): Promise<HarnessSnapshot> {
+    const state = this.#state();
+    this.#log("snapshots", known ?? null);
+    return {
+      version: state.version,
+      ...(known === state.version ? {} : { definition: state.definition }),
+      memory: state.memory,
+      auth: "subscription"
+    };
+  }
+
+  async memoryCommit(
+    session: string,
+    writes: MemoryWrite[]
+  ): Promise<MemoryWriteResult[]> {
+    this.#log("commits", { session, writes });
+    const state = this.#state();
+    if (state.memory === null)
+      return writes.map((w) => ({
+        path: w.path,
+        applied: false,
+        reason: "memory is off"
+      }));
+    const memory = new Map(state.memory.map((file) => [file.path, file]));
+    const results = writes.map((write): MemoryWriteResult => {
+      const held = memory.get(write.path);
+      if (
+        write.basedOn !== undefined &&
+        write.basedOn !== (held?.writtenAt ?? null)
+      )
+        return { path: write.path, applied: false, reason: "stale" };
+      if (write.content === null) memory.delete(write.path);
+      else
+        memory.set(write.path, {
+          path: write.path,
+          content: write.content,
+          writtenAt: write.writtenAt,
+          writtenBy: session
+        });
+      return { path: write.path, applied: true, writtenAt: write.writtenAt };
+    });
+    this.configure({ memory: [...memory.values()] });
+    return results;
+  }
+
+  async harnessEvents(session: string, events: HarnessEvent[]): Promise<void> {
+    if (this.#failPushes > 0) {
+      this.#failPushes -= 1;
+      throw new Error("the identity is down");
+    }
+    this.#log("pushes", { session, events });
+  }
+
+  /** Refuse the next `n` pushes. */
+  failPushes(n: number): void {
+    this.#failPushes = n;
+  }
+
+  /** What was logged under `key`, oldest first. */
+  logged(key: "snapshots" | "commits" | "pushes"): unknown[] {
+    return this.ctx.storage.kv.get<unknown[]>(`log:${key}`) ?? [];
+  }
+
+  memory(): MemoryFile[] | null {
+    return this.#state().memory;
+  }
+
+  #log(key: string, entry: unknown): void {
+    this.ctx.storage.kv.put(`log:${key}`, [
+      ...(this.ctx.storage.kv.get<unknown[]>(`log:${key}`) ?? []),
+      entry
+    ]);
+  }
+}
+
+/**
+ * Each session sandbox's CLI across its containers, the holds its specs
+ * release, and every entry its adapter persisted, in order.
+ */
+const clis = new Map<
+  string,
+  {
+    record: CliRecord;
+    holds: Holds;
+    fs: MemoryFs | undefined;
+    kept: unknown[];
+  }
+>();
+
+function cliOf(id: DurableObjectId) {
+  let cli = clis.get(id.toString());
+  if (!cli) {
+    cli = {
+      record: emptyRecord(),
+      holds: new Holds(),
+      fs: undefined,
+      kept: []
+    };
+    clis.set(id.toString(), cli);
+  }
+  return cli;
+}
+
+/** Where every session's home is made. */
+export const TEST_HOMES = "/sessions";
+
+/**
+ * A session sandbox over a fake container whose daemon serves the real session
+ * adapter and the real Claude Code driver, talking to the fake CLI
+ * (`./sandbox/fake-claude.ts`). Every container start is a new disk, so a
+ * restart has only what the sandbox kept.
+ */
+export class TestSessionDO extends HarnessSessionObject {
+  protected override containerFor(ctx: DurableObjectState): Container {
+    const cli = cliOf(ctx.id);
+    return containerFor(ctx.id, () => {
+      const fs = new MemoryFs();
+      cli.fs = fs;
+      const adapter = sessionAdapter({
+        driver: claudeCodeDriver(),
+        spawn: fakeClaudeSpawn(fs, cli.record, cli.holds),
+        fs,
+        fetch: (input, init) => {
+          const binding = fakeOf(ctx.id).intercepts.get(SESSION_HOST);
+          if (!binding) throw new Error(`nothing intercepts ${SESSION_HOST}`);
+          return binding.fetch(input, init);
+        },
+        homes: TEST_HOMES,
+        abortGraceMs: 2_000
+      });
+      return withControlSession({
+        ...adapter,
+        open: (context) =>
+          adapter.open({
+            ...context,
+            persist: (entries) => {
+              cli.kept.push(...structuredClone(entries));
+              context.persist(entries);
+            }
+          })
+      });
+    }).asContainer();
+  }
+
+  protected sandboxConfig(): SandboxObjectConfig {
+    return {
+      label: "test-session",
+      adapter: "claude-code",
+      instance: "lite",
+      egress: {
+        entrypoint: (
+          this.ctx.exports as unknown as {
+            TestSandboxEgress: SandboxObjectConfig["egress"]["entrypoint"];
+          }
+        ).TestSandboxEgress,
+        self: "TEST_SESSION",
+        rules: [SESSION_RULE]
+      },
+      installPlan: { ...DEFAULT_INSTALL_PLAN, overrides: {} }
+    };
+  }
+
+  protected override sessionConfig(): HarnessSessionConfig {
+    return { idleCompactMs: 60_000, compactInstructions: "keep the plan" };
+  }
+
+  /** What the CLI was asked and did, across this sandbox's containers. */
+  cli(): CliRecord {
+    return structuredClone(cliOf(this.ctx.id).record);
+  }
+
+  /** Whether the CLI is held on `name` now. */
+  holding(name: string): boolean {
+    return cliOf(this.ctx.id).holds.holding(name);
+  }
+
+  /** Let what the CLI holds on `name` go on. */
+  free(name: string): void {
+    cliOf(this.ctx.id).holds.release(name);
+  }
+
+  /** Every entry the adapter persisted, across containers, in order. */
+  kept(): unknown[] {
+    return structuredClone(cliOf(this.ctx.id).kept);
+  }
+
+  /** {@link MemoryFs.growNextRead}, on the current container's disk. */
+  growNextRead(match: string, text: string): void {
+    cliOf(this.ctx.id).fs?.growNextRead(match, text);
+  }
+
+  /** A file on the current container's disk, as text. */
+  diskFile(path: string): string | null {
+    return cliOf(this.ctx.id).fs?.text(path) ?? null;
+  }
+
+  /** Every file on the current container's disk under `dir`. */
+  diskFiles(dir: string): string[] {
+    return cliOf(this.ctx.id).fs?.under(dir).sort() ?? [];
+  }
+
+  crash(): Promise<void> {
+    return fakeOf(this.ctx.id).crash();
+  }
+
+  fake() {
+    const fake = fakeOf(this.ctx.id);
+    return { running: fake.running, starts: fake.starts };
+  }
+
+  /** A request from the container to `url`, through the intercept registered for its host. */
+  async throughEgress(url: string, init?: RequestInit): Promise<string> {
+    const binding = fakeOf(this.ctx.id).intercepts.get(new URL(url).hostname);
+    if (!binding)
+      throw new Error(`nothing intercepts ${new URL(url).hostname}`);
+    const response = await binding.fetch(url, init);
+    return `${response.status} ${await response.text()}`;
+  }
+
+  stored(key: string): unknown {
+    return this.ctx.storage.kv.get(key);
   }
 }
 

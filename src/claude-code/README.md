@@ -1,7 +1,8 @@
 # `@dynamicagents/agents-plugins/claude-code`
 
-Sub-agents whose model is the **Claude Code CLI**, running in a
-[`/sandbox`](../sandbox/) container whose disk is the checkout.
+A core **harness** whose sessions are the **Claude Code CLI**: one context, one
+[`/sandbox`](../sandbox/) container, one long-lived `claude -p` that takes new
+input while it works.
 
 ## Why this exists
 
@@ -16,38 +17,54 @@ and Haiku 4.5 all answer, at `service_tier: standard`. **The harness is the
 unlock, not the credential.** So the way to reach those models on a subscription
 is to run the sanctioned client, which is what this plugin makes delegable.
 
-## The shape: a writer, and the session is its model
+## The shape: a session sandbox per context
 
-Unusual for this package, and it is the whole design. Claude Code brings its own
-tools, its own loop and its own context management, so there is nothing for an
-agent loop to drive. So this package exports no plugin: it exports a writer's
-`SubAgentSpec` — `CLAUDE_CODE_AGENT` (`claude_code`) — and
-`claudeCodeModel`, a language model whose one call runs a session. A host
-binds the spec to a `SubAgent` whose `getModel()` returns one, and Think's
-recovery does the rest: a turn cut by an eviction or a deploy is continued, and
-the model picks the session up where it was.
+Claude Code brings its own tools, its own loop and its own context management, so
+there is nothing for an agent loop to drive. A step agent hands it the whole
+conversation instead: its `harness()` returns `claudeCodeHarness(...)`, and each
+context's session is a `ClaudeCodeSession` sandbox, named for the step agent, its
+binding and name, and the context (`sessionSandboxName`), whose container runs one
+CLI process for as long as the container lives.
 
-**A planner is a writer under `plan`.** The same spec under another name,
-description and input, in a worktree of its own, whose model sets
-`permissionMode: "plan"` and a named `schema`: it reads, edits nothing, and
-answers as data. Carrying the plan out is a later run that resumes it — see
-[A session has a handle](#a-session-has-a-handle-and-a-later-run-may-continue-it).
+What the session adds over the CLI is core's: the runs, their events and the push
+to the step agent are `SessionRuns` and `SessionEventOutbox` from
+`@dynamicagents/agents-core/harness`, so a run here settles exactly as a `think`
+session's does. The mechanism between the two is
+[`/sandbox`](../sandbox/)'s, and names no CLI; this subpath is the Claude-specific
+half: the driver the image's daemon runs, the credential swap, and the parse.
 
-It runs **detached**: the parent's call returns at once, and the report arrives
-as a later turn. A session runs for up to its `timeoutMs`, past a parent's turn.
+**Input steers.** An input that arrives while a run is working is written to the
+CLI's stdin at once, under an id of its own. A line written while a tool runs is
+folded into that turn; one written as the answer streams runs as a turn of its
+own, and the run waits for it, so the earlier answer reaches the person as text
+and the later one ends the run. A run ends once every line it wrote has finished.
 
-**One sub-agent run is one `claude -p` session.** Not one turn, and not one tool
-call — the unit has to be substantial, because of what an invocation costs before
-it does anything (see [Costs](#costs)).
+**Abort interrupts.** The CLI is sent `interrupt` with `cancel_queued`, which ends
+its turn and cancels whatever was written after it, and the process lives on for
+the next run. One that does not wind down within a grace period is killed, and
+the next run resumes its conversation.
+
+**The Definition is rendered around every run.** Before a run the daemon reads its
+prelude from the sandbox, which reads the identity: the soul into a file the CLI
+appends to its system prompt, the skills under the home's `.claude/skills`, the MCP servers into the
+config the CLI is launched with, and memory into the directory its settings name.
+After it, memory the CLI changed goes back to the identity, each write based on
+the version it was made from. A new Definition version respawns the CLI on the
+same conversation; `--system-prompt-snapshot off` is what lets the new soul and
+servers reach a resumed one.
+
+**The session's own tools load up front.** Core's tools, `ask_user` among them,
+are served at the session's host and named `harness` with `alwaysLoad`; every
+server the Definition names stays behind the CLI's tool search.
 
 Two nested notions of "subagent" that must never be conflated:
 
-|                               | Dynamic Agents sub-agent run           | Claude Code subagent          |
-| ----------------------------- | -------------------------------------- | ----------------------------- |
-| Durable                       | yes                                    | no                            |
-| Visible to the parent agent   | yes                                    | **no**                        |
-| Cancellable by Dynamic Agents | yes                                    | **no**                        |
-| Bounded by                    | `timeoutMs`, enforced by the sub-agent | `CLAUDE_CODE_MAX_*`, advisory |
+|                               | a Dynamic Agents session | a Claude Code subagent        |
+| ----------------------------- | ------------------------ | ----------------------------- |
+| Durable                       | yes                      | no                            |
+| Visible to the step agent     | yes                      | **no**                        |
+| Cancellable by Dynamic Agents | yes                      | **no**                        |
+| Bounded by                    | the step agent's run     | `CLAUDE_CODE_MAX_*`, advisory |
 
 ## The credential never enters the container
 
@@ -55,8 +72,8 @@ The container is an arbitrary-code-execution environment by design: `npm ci` run
 whatever `postinstall` a cloned repository ships, and the agent runs that
 repository's own build and test commands. So nothing secret goes in it.
 
-The session launches with `CREDENTIAL_PLACEHOLDER`, and the daemon points the CLI
-at `ANTHROPIC_PLACEHOLDER_HOST` over plain HTTP. The sandbox intercepts that host
+The CLI launches with `CREDENTIAL_PLACEHOLDER`, and the driver points it at
+`ANTHROPIC_PLACEHOLDER_HOST` over plain HTTP. The sandbox intercepts that host
 into its egress entrypoint on the **Worker** side, where `claudeCodeEgress`
 sets the pool's lead as the Bearer, on its way to `api.anthropic.com`, and rotates
 to the next credential when Anthropic says the current one's bucket is spent (see
@@ -64,7 +81,7 @@ below). Nothing in the container terminates TLS for Anthropic.
 
 A `postinstall` that dumps its environment learns the placeholder and nothing
 else. GitHub, as the deployment's account for a session that pushes its branch
-and opens its pull request, is [`/repo-github`](../repo-github/)'s egress rule —
+and opens its pull request, is [`/repo-github`](../repo-github/)'s egress rule:
 the same swap, for GitHub's hosts.
 
 **Every other host is reached directly, unrestricted.** A curated list is
@@ -115,196 +132,138 @@ Three behaviours are worth knowing before you rely on it:
   is a `500` instead, because that one needs an operator and a `429` would hide
   it behind a retry loop.
 
-**A mark lasts one session.** Call the pool's `admit()` before a session starts.
-It forgets every mark, so that session's first model call asks Anthropic again. A
+**A mark lasts one run.** `ClaudeCodeSession` calls the pool's `admit()` as each
+run's prelude is read, which forgets every mark, so that run's first model call
+asks Anthropic again. A
 plan upgrade, extra usage switched on, or an early reset makes a stored `resetAt`
 wrong, and trusting it would refuse work Anthropic would serve, for hours. Asking
 again costs one free `429` per credential that is still spent. The rest is in
 `credentials.ts`.
 
-The pool lives in the sandbox object, through `credentialHost`: each sandbox
-learns a rotation independently, which costs one wasted `429` per sandbox per
+The pool lives in the session sandbox, through `credentialHost`: each session
+learns a rotation independently, which costs one wasted `429` per session per
 rotation and saves a Durable Object class, a binding and an RPC on the rotation
 path. The egress logs every `401`/`403`/`429` whole, headers and body, so a
 refusal of any other shape arrives named.
 
-## What the host must provide
+## What a deployment provides
 
-A sandbox class that holds the pool and answers the egress's lease:
+A session class, its egress entrypoint, and a step agent whose harness is the
+sessions:
 
 ```ts
+import { WorkerEntrypoint } from "cloudflare:workers";
+import type { EgressRoute } from "agents/harness/container";
+import { createToolServer } from "@dynamicagents/agents-core/mcp/server";
 import {
-  credentialHost,
-  type CredentialLease
+  ClaudeCodeSession,
+  claudeCodeEgress,
+  claudeCodeHarness
 } from "@dynamicagents/agents-plugins/claude-code";
-import { SandboxObjectBase } from "@dynamicagents/agents-plugins/sandbox";
+import {
+  DEFAULT_INSTALL_PLAN,
+  sandboxEgress,
+  sessionEgress,
+  type SandboxObjectConfig
+} from "@dynamicagents/agents-plugins/sandbox";
 
-export class CoderSandbox
-  extends SandboxObjectBase<Env>
-  implements CredentialLease
-{
-  readonly #pool = credentialHost({
-    storage: this.ctx.storage,
-    credentials: () => [this.env.CLAUDE_CODE_OAUTH_TOKEN_1].filter(Boolean)
-  });
-  lead() {
-    return this.#pool.lead();
+const RULES = [
+  claudeCodeEgress(),
+  sessionEgress({ toolServer: createToolServer() })
+];
+
+export class CoderSession extends ClaudeCodeSession<Env> {
+  protected claudeCredentials() {
+    return [this.env.CLAUDE_CODE_OAUTH_TOKEN_1].filter(Boolean);
   }
-  spend(id: string, resetAt: number) {
-    return this.#pool.spend(id, resetAt);
+
+  protected sandboxConfig(): SandboxObjectConfig {
+    return {
+      label: "coder",
+      adapter: "claude-code",
+      instance: "standard-2",
+      egress: {
+        entrypoint: this.ctx.exports.SessionEgress,
+        self: "CODER_SESSION",
+        rules: RULES
+      },
+      installPlan: DEFAULT_INSTALL_PLAN
+    };
   }
-  reject(id: string) {
-    return this.#pool.reject(id);
+
+  protected override sessionConfig() {
+    return {
+      idleCompactMs: 30 * 60_000,
+      compactInstructions: "Keep the plan."
+    };
   }
-  admit() {
-    return this.#pool.admit();
+}
+
+export class SessionEgress extends WorkerEntrypoint<
+  Env,
+  { routes: readonly EgressRoute[] }
+> {
+  override fetch(request: Request) {
+    return sandboxEgress(request, this.ctx.props.routes, this.env, RULES);
   }
-  // sandboxConfig(): its egress rules include `claudeCodeEgress()`.
+}
+
+class Coder extends StepAgent<Env> {
+  protected harness() {
+    return claudeCodeHarness({
+      namespace: this.env.CODER_SESSION,
+      // The binding the workflow names this agent by, and its name.
+      identity: { binding: "CODER", name: this.name }
+    });
+  }
 }
 ```
 
-An egress entrypoint serving those rules — `sandboxEgress` in
-[`/sandbox`](../sandbox/) — and an image whose daemon runs this package's CLI, from
+And an image whose daemon runs the driver, from
 `@dynamicagents/agents-plugins/claude-code/daemon`, with the CLI installed at
 `VERIFIED_CLAUDE_CODE_VERSION`:
 
 ```ts
 // The image's daemon entry, bundled by the deployment.
 serveSandboxDaemon({
-  cli: claudeCodeDaemonCli({
-    id: "claude-code",
-    schemas: { plan: PLAN_SCHEMA }
-  })
+  driver: claudeCodeDriver({ model: "opus", effort: "high" })
 });
 ```
 
-And the sub-agent's model:
+`idleCompactMs` compacts a conversation that has sat idle that long after a run,
+with `compactInstructions` saying what to keep; the same instructions shape the
+CLI's own compaction, through a `PreCompact` hook. Without it a conversation is
+compacted only when the CLI decides to, or when the step agent asks. A `/compact`
+a person sends is a run like any other; only the session's own compaction stays
+out of the runs.
 
-```ts
-class Writer extends SubAgent<Env> {
-  static spec = { ...CLAUDE_CODE_AGENT, prepare, settle };
+## How a session survives
 
-  override getModel() {
-    // `prepare` claims a sandbox for this run and returns where its checkout is.
-    const { sandboxName, dir } = this.pluginContext().runtime() as {
-      sandboxName: string;
-      dir: string;
-    };
-    return claudeCodeModel({
-      // A new stub per call: a call that failed may have been its stub's last.
-      sandbox: () => this.env.CODER_SANDBOX.getByName(sandboxName),
-      storage: this.ctx.storage,
-      runId: this.name,
-      dir,
-      note: this.note.bind(this),
-      // The session's handle, for a later run to continue it.
-      onSession: (record) => this.#recordSession(record),
-      // The task, as the session's prompt. A throw refuses the run.
-      brief: async (task) => this.#brief(task),
-      // One more turn for a session that left work uncommitted, or none.
-      followUp: async (session) => this.#uncommittedPrompt(session),
-      // What the parent receives. Run once, and kept.
-      report: async ({ session, followUp }) => this.#report(session, followUp)
-    });
-  }
-}
-```
+**The CLI outlives its runs, and its conversation outlives the container.** The
+daemon keeps each session's `.claude/projects` under its home and mirrors it to
+the sandbox, with the conversation's id. A new container restores both, and the
+next run resumes that conversation; a reattach to a running container, after the
+sandbox was evicted, reopens nothing.
 
-## How a run survives
+**Nothing streams.** The sandbox records what the container reports as it
+arrives, numbered without gaps, and pushes it to the step agent with retries; the
+step agent reads what it missed by number. A reset of either object costs one
+read.
 
-The model keeps every step it has taken in the sub-agent's own storage — the
-brief, each attempt, the session's end, whether a follow-up was asked for and how
-it ended, and the report. A continued turn calls it again and finds them, so it
-polls the operation it already submitted rather than starting a second session,
-asks nothing twice, and reports once.
+**A CLI that dies mid-run ends the run** `unanswered`, with the end of what it
+wrote on stderr, and the next run resumes the conversation.
 
-**Nothing streams.** The session runs as a harness operation the sandbox keeps,
-and the model polls it: a reset of either object costs one poll.
+**Reclaiming a session keeps its runs.** The container and the CLI's conversation
+go, and the next run starts a fresh conversation; the runs, their events and the
+scope stay, so the event numbers never restart under the step agent. Memory is
+the identity's, and survives either way.
 
-**A lost container resumes the session.** The operation settles as
-`container_lost`, and the model submits the next attempt to the same harness
-session, whose CLI conversation the harness kept: the session is told what
-happened (`CONTAINER_LOST_PROMPT`), not briefed again. A turn that kills its
-container every time is resubmitted a bounded number of times.
-
-**So does an API error the CLI gave up on.** A response cut off after part of it
-was complete is one the CLI never retries, since a resend could run a tool call
-twice, and it ends the session with `API Error: …` as its answer. The model
-resumes the same conversation (`API_ERROR_PROMPT`) after a doubling backoff, a
-bounded number of times and within the session's limit; a 4xx is final.
-`transientApiError` in `./model.ts` says which errors qualify.
-
-**The report is the only text the model streams.** A run's result is what its
-assistant messages say, so narration streamed as text would become the result.
-What the session says as it works goes to the parent as **notes**, through
-`note`, each filed at the time the daemon read its line. Prose is a plain note;
-every tool call, its result and the session's start and end are a note with a
-**card** — the tool, what it acted on, its input and output folded beneath
-(`./cards.ts`). A thinking block is a card too, saying only how long it streamed —
-"Thought for 5s", timed from its first `thinking_tokens` line so a retry or a slow
-first token is not counted — and never what it said.
-
-**A `schema` makes the answer data**, for a session whose answer a host acts on
-field by field rather than passing along: `report` reads it as the result's
-`structured`. It names a schema the daemon was built with, because a prompt is
-stored and a schema there would be too.
-
-**The follow-up is a second operation on the same session**, under the session's
-own mode. **A cancelled turn stops the session**: the model's abort signal ends
-the run in the sandbox.
-
-**`runtime()` is where the sandbox comes from.** The spec's `prepare` runs on the
-parent, where the caller is known, and returns the sandbox name and the checkout;
-the sub-agent reads both back from `runtime()`. It is deliberately not the
-sub-agent's input, because the parent's model writes that, and a model-authored
-sandbox name would let it name somebody else's.
-
-## A session has a handle, and a later run may continue it
-
-Every session's `init` line names it, within seconds of starting. That id is the
-handle to the whole conversation, and it reaches a host two ways:
-
-- on `SessionEnd.sessionId` — which is the half that matters, because the
-  sessions worth continuing are often the ones that never reach a `result` line.
-  A time limit or a cancel ends a session with no result at all;
-- through **`onSession`**, called with the id the moment it appears and again with
-  the session's end. The first call is what makes a session that is about to be
-  killed resumable; the second says how the conversation it left stands.
-
-`onSession` is best-effort, like `note` — a throw is logged and the run goes on.
-A host keys its record on the id and keeps an `end` once it has one; a recovered
-turn can report the same id again without one.
-
-**A run continues a conversation with `resume`**, naming another run in the same
-sandbox — which conversations exist there, and which a caller may continue, are
-the host's questions, not the model's. The run's prompt is then the next user
-turn: the session already holds the conversation, so a brief that restates it
-pays for it twice. `fork` continues it under a **new** id and leaves the original
-whole, which is what a change of mode wants — a planning session, run under
-`plan`, continued under the mode that writes, with the plan's own conversation
-still resumable for an edit.
-
-A conversation lives in the sandbox that ran it: the harness keeps each session's
-`.claude/projects` under its home and mirrors it to the object, so it outlives the
-container. What that does not buy is reach across sandboxes — a run continues one
-only from the same sandbox, and anywhere else the CLI reports it has no such
-conversation, while the branch and its commits are untouched.
-
-Measured against the pinned CLI, and all of it load-bearing here:
-
-- `--resume <id> --permission-mode <other>` is accepted, and the `init` line
-  reports the **new** mode. A resume can therefore change mode, which is the whole
-  of "going from a plan to doing the work" at the CLI level.
-- `--resume <unknown-id>` is **not a failed session**: the CLI prints
-  `No conversation found with session ID: …` and emits a `result` line —
-  `error_during_execution`, `is_error: true`, the sentence in `errors`, no reply —
-  then exits 1 in milliseconds. Its client still makes its own startup requests,
-  but nothing is inferred and nothing is billed. Report it as "not resumable" and
-  delegate again without `resume`.
-- **`--session-id` is deliberately not used.** A relaunch with one exits 1 with
-  `Session ID … is already in use` on stderr and nothing on stdout — the class of
-  death that reports nothing. The `init` line's id gives the same handle and adds
-  no failure.
+**What the session says as it works is its run's transcript.** Text the model
+writes on its way to a tool reaches the person; every tool call, its result and
+each turn's start and end are a note with a **card** (`./cards.ts`): the tool,
+what it acted on, its input and output folded beneath. A thinking block is a card
+too, saying only how long it streamed, timed from its first `thinking_tokens`
+line, and never what it said. The CLI's own subagents' lines stay out of it.
 
 ## Updating Claude Code
 
@@ -315,7 +274,7 @@ checked against. A deployment's image pins the same version, and should check th
 the two agree.
 
 A newer version is verified by running this repo's `npm run probe:claude-code`,
-which launches it as the daemon does, without a container. This repo's AGENTS.md
+which drives it through the driver, without a container. This repo's AGENTS.md
 ("Updating Claude Code") has the procedure. Under the placeholder base URL the CLI
 makes no settings or policy reads and sends fewer betas than against
 `api.anthropic.com` — the probe's capture records what it does send. The probe
@@ -335,7 +294,7 @@ prose that reads like considered reluctance rather than a blocked tool. It exits
 `permission denied for <Tool>: …` progress note and the count lands in the
 session's footer, so a run that did nothing says so somewhere.
 
-So the mode defaults to `bypassPermissions`, and the narrower modes are not
+So the mode is `bypassPermissions`, and the narrower modes are not
 alternatives:
 
 | mode                | what a session can do                                                                                  |
@@ -344,7 +303,7 @@ alternatives:
 | `acceptEdits`       | edit files; `npm ci`, `git` and the test suite still denied                                            |
 | `dontAsk`           | "deny if not pre-approved" — the default's behaviour, named                                            |
 | `manual`            | documented by the CLI and unexercised here — whatever it would prompt for, headless denies             |
-| `plan`              | reads and produces a plan, changing nothing — a planning run's mode, answering through a `schema`      |
+| `plan`              | reads and produces a plan, changing nothing, and waits for an approval nobody headless can give        |
 | `auto`              | a model classifier rules on each call, spending the same subscription bucket the session is drawing on |
 | `bypassPermissions` | the whole job                                                                                          |
 
@@ -355,23 +314,16 @@ repository's `postinstall` and its test suite, which is arbitrary code execution
 by design. Gating the agent's own edits while those doors stand open costs the
 agent its job and buys nothing. Containment is the credential swap.
 
-**A planning run is the one place another mode belongs**, and it is set per run —
-`permissionMode: "plan"` on the model — over the daemon's. Under `plan` a session
-reads, edits nothing, and is denied what would change the tree, the test suite
-included; there is nobody to approve its plan, so it answers through a `schema`
-instead. Carrying the plan out is a later run that resumes it with `fork` under
-the daemon's mode.
-
 ## Costs
 
-What drives the sizing here is not a spend cap — this package deliberately does
-not have one — but `timeoutMs`, how many sessions run at once, `effort`, and how
-large a brief is worth writing.
+What drives the sizing here is not a spend cap, which this package deliberately
+does not have, but how many sessions run at once, `effort`, and how long a
+conversation runs before it is compacted.
 
 **The harness prefix is ~18.7-27k cached tokens per invocation.** A ten-call
 burst billed **twenty** raw input tokens against 187,130 cache reads. On anything
-short the prefix is the bill — which is why a run must be a substantial unit of
-work, and why warm containers and temporally clustered runs matter.
+short the prefix is the bill, which is why a long-lived process that keeps its
+cache warm between runs matters.
 
 **A 5-hour session is worth roughly $10 of Opus-equivalent.** Usage draws the
 interactive session bucket, so agent work competes with whoever is using Claude
@@ -395,7 +347,7 @@ worth more than two that half-finish — but it is bought, not free.
   suite, so suppressing `.claude/` closes one door while the others stand open by
   design — it costs the agent its context and buys nothing. Containment is the
   credential swap. A deployment's `env` cannot set `CLAUDE_CONFIG_DIR`: the
-  harness mirrors only each session's `.claude/projects`, so a moved one is a
+  daemon mirrors only each session's `.claude/projects`, so a moved one is a
   conversation a lost container cannot resume.
 - **No claude.ai login flow, ever.** Credentials are BYO-paste from
   `claude setup-token`. Anthropic does not allow third-party developers to offer
@@ -407,7 +359,7 @@ worth more than two that half-finish — but it is bought, not free.
   running the session and multiplies whatever the flag says. What it does instead
   is stop a long session mid-edit at a number picked without reference to the
   task, leaving a half-finished checkout that costs more to read than the turns
-  saved. `timeoutMs` is the ceiling.
+  saved. The step agent's run is the ceiling, and its abort stops the turn.
 
 > A deployment-wide subscription token means one person's plan backs everyone
 > using that deployment. That is fine for a single-operator fork and it is the

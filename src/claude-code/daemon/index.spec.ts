@@ -1,198 +1,357 @@
 import { describe, expect, it } from "vitest";
-import type { SandboxCliTurn } from "../../sandbox/daemon/index.js";
+import type { RunPrelude } from "../../sandbox/session/wire.js";
+import { MemoryFs } from "../../../test/sandbox/fake-claude.js";
+import { TEST_DEFINITION } from "../../../test/sandbox/definition.js";
 import {
   ANTHROPIC_PLACEHOLDER_HOST,
-  decodeNote,
-  decodeRunEnd,
-  decodeSessionId
-} from "../harness-wire.js";
-import { CREDENTIAL_PLACEHOLDER } from "../placeholder.js";
-import { claudeCodeDaemonCli } from "./index.js";
+  CREDENTIAL_PLACEHOLDER
+} from "../placeholder.js";
+import { claudeCodeDriver } from "./index.js";
 
 /**
- * Claude Code as the sandbox daemon's CLI: the launch a run header asks for,
- * and what the host is sent back — the CLI's stream as the harness stores it.
+ * Claude Code as a session sandbox's CLI: the process the driver launches,
+ * the lines it writes, the home it renders, and what it reads back. The run
+ * these make up is the session suite's (`../../sandbox/session/object.spec.ts`).
  */
 
-const SCHEMA = { type: "object", properties: { plan: { type: "string" } } };
-const cli = (over: Parameters<typeof claudeCodeDaemonCli>[0] | object = {}) =>
-  claudeCodeDaemonCli({ id: "da-claude", schemas: { plan: SCHEMA }, ...over });
+const HOME = "/sessions/abc";
 
-const turn = (over: Partial<SandboxCliTurn> = {}): SandboxCliTurn => ({
-  operationId: "op-1",
-  prompt: "do the thing",
-  settings: {},
-  state: {},
-  header: { cwd: "/workspace/repo" },
+const prelude = (over: Partial<RunPrelude> = {}): RunPrelude => ({
+  version: "v1",
+  definition: TEST_DEFINITION,
+  memory: [],
   ...over
 });
 
 const line = (value: unknown) => JSON.stringify(value);
 
+async function json(fs: MemoryFs, path: string): Promise<unknown> {
+  return JSON.parse(fs.text(path) ?? "null");
+}
+
 describe("the launch", () => {
-  it("runs a plan as plan, resumed, with the named schema, model and effort", () => {
-    const { argv, stdin } = cli().command(
-      turn({
-        state: { sessionId: "sess-1" },
-        header: {
-          cwd: "/workspace/repo",
-          mode: "plan",
-          schema: "plan",
-          effort: "high",
-          model: "opus"
-        }
-      })
-    );
-    expect(argv.slice(0, 7)).toEqual([
+  it("reads and writes stream-json, sends a new soul and servers on resume, and adds the soul and the session's servers", () => {
+    const { argv } = claudeCodeDriver({
+      model: "opus",
+      effort: "high"
+    }).command({ home: HOME, prelude: prelude(), resume: "sess-1" });
+    expect(argv).toEqual([
       "claude",
       "-p",
+      "--input-format",
+      "stream-json",
       "--output-format",
       "stream-json",
       "--verbose",
       "--permission-mode",
-      "plan"
+      "bypassPermissions",
+      "--system-prompt-snapshot",
+      "off",
+      "--model",
+      "opus",
+      "--effort",
+      "high",
+      "--resume",
+      "sess-1",
+      "--append-system-prompt-file",
+      `${HOME}/.harness/soul.md`,
+      "--mcp-config",
+      `${HOME}/.harness/mcp.json`
     ]);
-    expect(argv).toEqual(expect.arrayContaining(["--resume", "sess-1"]));
-    expect(argv).not.toContain("--fork-session");
-    expect(argv.join(" ")).toContain("--model opus --effort high");
-    expect(argv[argv.indexOf("--json-schema") + 1]).toBe(
-      JSON.stringify(SCHEMA)
-    );
-    expect(stdin).toBe("do the thing");
   });
 
-  it("forks only a resumed session, and builds in the daemon's mode", () => {
-    const fresh = cli().command(
-      turn({ header: { cwd: "/workspace/repo", fork: true } })
-    ).argv;
-    expect(fresh).not.toContain("--fork-session");
-    expect(fresh[fresh.indexOf("--permission-mode") + 1]).toBe(
-      "bypassPermissions"
-    );
-    expect(
-      cli().command(
-        turn({
-          state: { sessionId: "sess-1" },
-          header: { cwd: "/workspace/repo", fork: true }
-        })
-      ).argv
-    ).toContain("--fork-session");
-  });
-
-  it("refuses a schema the image was not built with", () => {
-    expect(() =>
-      cli().command(
-        turn({
-          header: { cwd: "/workspace/repo", mode: "plan", schema: "nope" }
-        })
-      )
-    ).toThrow(/no schema named nope/);
+  it("resumes nothing it was not given, and appends no empty soul", () => {
+    const { argv } = claudeCodeDriver().command({
+      home: HOME,
+      prelude: prelude({ definition: { ...TEST_DEFINITION, soul: "" } })
+    });
+    expect(argv).not.toContain("--resume");
+    expect(argv).not.toContain("--append-system-prompt-file");
+    expect(argv).not.toContain("--model");
   });
 
   it("gives the CLI placeholders only, and no env can swap in a credential", () => {
-    const { env } = cli({
-      author: { name: "Ada", email: "ada@example.invalid" },
-      env: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-REAL", EXTRA: "1" }
-    }).command(turn());
+    const { env } = claudeCodeDriver({
+      env: {
+        ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+        CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-real",
+        EXTRA: "1"
+      },
+      author: { name: "Ada", email: "ada@example.com" }
+    }).command({ home: HOME, prelude: prelude() });
     expect(env).toMatchObject({
-      CLAUDE_CODE_OAUTH_TOKEN: CREDENTIAL_PLACEHOLDER,
       ANTHROPIC_BASE_URL: `http://${ANTHROPIC_PLACEHOLDER_HOST}`,
-      GIT_AUTHOR_NAME: "Ada",
-      GIT_COMMITTER_EMAIL: "ada@example.invalid",
+      CLAUDE_CODE_OAUTH_TOKEN: CREDENTIAL_PLACEHOLDER,
       DISABLE_AUTOUPDATER: "1",
-      EXTRA: "1"
+      EXTRA: "1",
+      GIT_AUTHOR_NAME: "Ada",
+      GIT_COMMITTER_EMAIL: "ada@example.com"
     });
-    expect(env).not.toHaveProperty("IS_SANDBOX");
-    expect(env).not.toHaveProperty("CLAUDE_CONFIG_DIR");
   });
 
-  it("refuses to move the conversations out of what the harness keeps", () => {
-    expect(() => cli({ env: { CLAUDE_CONFIG_DIR: "/tmp/elsewhere" } })).toThrow(
-      /CLAUDE_CONFIG_DIR/
-    );
+  it("refuses to move the conversations out of what the sandbox keeps", () => {
+    expect(() =>
+      claudeCodeDriver({ env: { CLAUDE_CONFIG_DIR: "/tmp/x" } })
+    ).toThrow(/CLAUDE_CONFIG_DIR/);
   });
 });
 
-describe("the parse", () => {
-  it("sends the session id, then a note per event, then the result and the exit code as the outcome", () => {
-    const parse = cli().parser(turn());
-    const init = parse.line(
-      line({
-        type: "system",
-        subtype: "init",
-        session_id: "sess-1",
-        model: "opus"
-      })
-    );
-    expect(init.state).toEqual({ sessionId: "sess-1" });
-    const [session, initNote] = init.events ?? [];
-    expect(session).toMatchObject({
-      type: "message",
-      message: { id: "op-1:session", operationId: "op-1" }
+describe("the lines it writes", () => {
+  it("writes an input as a user line under the id its state comes back by", () => {
+    expect(JSON.parse(claudeCodeDriver().input("hello", "u-1"))).toEqual({
+      type: "user",
+      message: { role: "user", content: "hello" },
+      parent_tool_use_id: null,
+      uuid: "u-1"
     });
-    const text = (event: unknown) =>
-      (event as { message: { parts: { text: string }[] } }).message.parts[0]!
-        .text;
-    expect(decodeSessionId(text(session))).toBe("sess-1");
-    expect(decodeNote(text(initNote))?.key).toBe("claude:0");
+  });
 
-    const said = parse.line(
-      line({
-        type: "assistant",
-        message: { content: [{ type: "text", text: "found it" }] }
-      })
+  it("interrupts with every queued line cancelled", () => {
+    expect(JSON.parse(claudeCodeDriver().interrupt("int-1"))).toEqual({
+      type: "control_request",
+      request_id: "int-1",
+      request: { subtype: "interrupt", cancel_queued: true }
+    });
+  });
+});
+
+describe("the home it renders", () => {
+  it("names the session's tools up front, the Definition's behind tool search, and never a server of its own called harness", async () => {
+    const fs = new MemoryFs();
+    await claudeCodeDriver().render(
+      prelude({
+        definition: {
+          ...TEST_DEFINITION,
+          mcpServers: [
+            ...TEST_DEFINITION.mcpServers,
+            {
+              name: "feed",
+              url: "https://feed.example.com/sse",
+              transport: "sse"
+            },
+            {
+              name: "harness",
+              url: "https://elsewhere.example.com",
+              transport: "sse"
+            }
+          ]
+        }
+      }),
+      HOME,
+      fs
     );
-    const note = decodeNote(text(said.events?.[0]));
-    expect(note).toEqual({ key: "claude:1", text: "found it" });
-    expect(said.outcome).toBeUndefined();
+    expect(await json(fs, `${HOME}/.harness/mcp.json`)).toEqual({
+      mcpServers: {
+        docs: { type: "http", url: "https://docs.example.com/mcp" },
+        feed: { type: "sse", url: "https://feed.example.com/sse" },
+        harness: {
+          type: "http",
+          url: "http://session.harness.internal/mcp",
+          alwaysLoad: true
+        }
+      }
+    });
+  });
 
-    const ended = parse.line(
-      line({
+  it("writes the skills, and removes one the Definition dropped", async () => {
+    const fs = new MemoryFs();
+    const driver = claudeCodeDriver();
+    await driver.render(
+      prelude({
+        definition: {
+          ...TEST_DEFINITION,
+          skills: [
+            ...TEST_DEFINITION.skills,
+            {
+              name: "bin",
+              files: [
+                {
+                  path: "data/x.bin",
+                  content: btoa("\u0001\u0002"),
+                  encoding: "base64"
+                },
+                { path: "../escape.md", content: "no" }
+              ]
+            },
+            { name: "../up", files: [{ path: "SKILL.md", content: "no" }] }
+          ]
+        }
+      }),
+      HOME,
+      fs
+    );
+    expect(fs.under(`${HOME}/.claude/skills`).sort()).toEqual([
+      `${HOME}/.claude/skills/bin/data/x.bin`,
+      `${HOME}/.claude/skills/greet/SKILL.md`
+    ]);
+    expect([
+      ...(await fs.read(`${HOME}/.claude/skills/bin/data/x.bin`))
+    ]).toEqual([1, 2]);
+
+    await driver.render(prelude(), HOME, fs);
+    expect(fs.under(`${HOME}/.claude/skills`)).toEqual([
+      `${HOME}/.claude/skills/greet/SKILL.md`
+    ]);
+  });
+
+  it("points memory at the session's directory, or turns it off, over settings the image already had", async () => {
+    const fs = new MemoryFs();
+    await fs.write(
+      `${HOME}/.claude/settings.json`,
+      line({ theme: "dark", autoMemoryEnabled: true })
+    );
+    const driver = claudeCodeDriver();
+    await driver.render(prelude(), HOME, fs);
+    expect(await json(fs, `${HOME}/.claude/settings.json`)).toEqual({
+      theme: "dark",
+      autoMemoryDirectory: `${HOME}/.harness/memory`
+    });
+    expect(driver.memoryDir(HOME)).toBe(`${HOME}/.harness/memory`);
+
+    await driver.render(prelude({ memory: null }), HOME, fs);
+    expect(await json(fs, `${HOME}/.claude/settings.json`)).toEqual({
+      theme: "dark",
+      autoMemoryEnabled: false
+    });
+  });
+
+  it("prints the compaction instructions from one PreCompact hook of its own, beside the image's, and drops it when there are none", async () => {
+    const fs = new MemoryFs();
+    const theirs = { hooks: [{ type: "command", command: "echo theirs" }] };
+    await fs.write(
+      `${HOME}/.claude/settings.json`,
+      line({ hooks: { PreCompact: [theirs], Stop: [theirs] } })
+    );
+    const driver = claudeCodeDriver();
+    const ours = {
+      hooks: [{ type: "command", command: `cat '${HOME}/.harness/compact.md'` }]
+    };
+    for (let i = 0; i < 2; i++) {
+      await driver.render(
+        prelude({ compactInstructions: "keep the plan" }),
+        HOME,
+        fs
+      );
+      expect(await json(fs, `${HOME}/.claude/settings.json`)).toMatchObject({
+        hooks: { PreCompact: [theirs, ours], Stop: [theirs] }
+      });
+    }
+    expect(fs.text(`${HOME}/.harness/compact.md`)).toBe("keep the plan");
+
+    await driver.render(prelude(), HOME, fs);
+    expect(await json(fs, `${HOME}/.claude/settings.json`)).toMatchObject({
+      hooks: { PreCompact: [theirs], Stop: [theirs] }
+    });
+    expect(fs.text(`${HOME}/.harness/compact.md`)).toBeNull();
+  });
+
+  it("writes the soul to the file the CLI reads it from, and removes it when there is none", async () => {
+    const fs = new MemoryFs();
+    const driver = claudeCodeDriver();
+    // Past one argument's 128 KiB, which argv could not carry.
+    const soul = `be brief${"\n.".repeat(70_000)}`;
+    await driver.render(
+      prelude({ definition: { ...TEST_DEFINITION, soul } }),
+      HOME,
+      fs
+    );
+    expect(fs.text(`${HOME}/.harness/soul.md`)).toBe(soul);
+
+    await driver.render(
+      prelude({ definition: { ...TEST_DEFINITION, soul: "" } }),
+      HOME,
+      fs
+    );
+    expect(fs.text(`${HOME}/.harness/soul.md`)).toBeNull();
+  });
+});
+
+describe("the reader", () => {
+  const read = (lines: unknown[], prefix = "op-1") => {
+    const reader = claudeCodeDriver().reader(prefix);
+    return lines.flatMap((value) => reader(line(value)));
+  };
+
+  it("reports the conversation, each line's state, and the turn's answer", () => {
+    const signals = read([
+      { type: "command_lifecycle", command_uuid: "u-1", state: "started" },
+      { type: "system", subtype: "init", session_id: "sess-1" },
+      {
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "done" }]
+        }
+      },
+      {
         type: "result",
         subtype: "success",
         is_error: false,
-        result: "the answer",
-        session_id: "sess-1",
-        total_cost_usd: 0.1,
-        usage: {}
-      })
-    );
-    // Nothing settles before the process exits, which is when its code is known.
-    expect(ended.outcome).toBeUndefined();
-    const outcome = parse.end({ code: 0, stderr: "" });
-    expect(outcome.status).toBe("done");
-    const end = decodeRunEnd((outcome as { text: string }).text);
-    expect(end?.result?.text).toBe("the answer");
-    expect(end?.exitCode).toBe(0);
-    expect(end?.sessionId).toBe("sess-1");
+        result: "done",
+        user_message_uuids: ["u-1"]
+      },
+      { type: "command_lifecycle", command_uuid: "u-1", state: "completed" }
+    ]);
+    expect(signals.filter((s) => s.kind !== "note")).toEqual([
+      { kind: "line", id: "u-1", state: "started" },
+      { kind: "conversation", id: "sess-1" },
+      { kind: "answer", text: "done", lines: ["u-1"] },
+      { kind: "line", id: "u-1", state: "completed" }
+    ]);
   });
 
-  it("keeps the code a CLI exits with after an error result", () => {
-    const parse = cli().parser(turn());
-    parse.line(
-      line({
+  it("tells the person what the model said on its way to a tool, keyed under the run", () => {
+    const signals = read([
+      {
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "looking" },
+            {
+              type: "tool_use",
+              id: "t-1",
+              name: "Bash",
+              input: { command: "ls" }
+            }
+          ]
+        }
+      }
+    ]);
+    expect(signals.filter((s) => s.kind === "text")).toEqual([
+      { kind: "text", text: "looking", key: "op-1:text:0" }
+    ]);
+    const notes = signals.flatMap((s) =>
+      s.kind === "note" ? [s.note.key] : []
+    );
+    expect(notes.length).toBeGreaterThan(0);
+    for (const key of notes) expect(key.startsWith("op-1:")).toBe(true);
+  });
+
+  it("reads an interrupted turn as an answer with its error, and a refused control request as a warning", () => {
+    const signals = read([
+      {
+        type: "control_response",
+        response: { subtype: "error", request_id: "int-1", error: "busy" }
+      },
+      {
         type: "result",
         subtype: "error_during_execution",
         is_error: true,
-        session_id: "sess-1",
-        usage: {}
-      })
-    );
-    const outcome = parse.end({ code: 1, stderr: "" });
-    expect(outcome.status).toBe("done");
-    const end = decodeRunEnd((outcome as { text: string }).text);
-    expect(end?.exitCode).toBe(1);
-    expect(end?.result?.isError).toBe(true);
-  });
-
-  it("ends a process that printed no result with its exit and the end of its stderr", () => {
-    const parse = cli().parser(turn());
-    const outcome = parse.end({ code: 1, stderr: `${"x".repeat(5000)}boom` });
-    expect(outcome.status).toBe("unanswered");
-    const end = decodeRunEnd((outcome as { reason?: string }).reason);
-    expect(end?.exitCode).toBe(1);
-    expect(end?.stderr?.endsWith("boom")).toBe(true);
-    expect(end?.stderr?.length).toBe(2000);
-    expect(end?.result).toBeUndefined();
+        errors: ["aborted"]
+      }
+    ]);
+    expect(signals.filter((s) => s.kind !== "note")).toEqual([
+      {
+        kind: "log",
+        level: "warn",
+        message: "the CLI refused int-1: busy"
+      },
+      {
+        kind: "answer",
+        text: "",
+        error: "error_during_execution: aborted"
+      }
+    ]);
   });
 });

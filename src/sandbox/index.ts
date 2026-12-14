@@ -1,6 +1,7 @@
 /**
  * `@dynamicagents/agents-plugins/sandbox` — a container whose disk is the checkout,
- * driven from a Durable Object through `agents`' `ContainerHarness`.
+ * driven from a Durable Object through `agents`' `ContainerHarness`, and the
+ * harness session that runs a CLI in one.
  *
  * The README has the model. The daemon an image runs is the separate,
  * Node-only `@dynamicagents/agents-plugins/sandbox/daemon`.
@@ -9,26 +10,32 @@ export {
   SandboxObjectBase,
   type CheckoutRecord,
   type ExecResult,
-  type PolledMessage,
-  type PollResult,
   type SandboxObjectConfig,
   type SnapshotSeed
 } from "./object.js";
 export {
+  HarnessSessionObject,
+  type HarnessSessionConfig,
+  type SessionFileRead
+} from "./session/object.js";
+export {
+  sandboxHarness,
+  type SandboxHarnessOptions,
+  type SessionStub
+} from "./session/harness.js";
+export { sessionEgress, type SessionToolServer } from "./session/egress.js";
+export {
+  COMPACT_INPUT,
+  COMPACT_OPERATION_PREFIX,
   CONTROL_SESSION,
   CONTROL_WAKE,
   EGRESS_READY,
   RUN_DIR,
-  SANDBOX_CONTRACT
+  SANDBOX_CONTRACT,
+  SESSION_HOST,
+  SESSION_PATHS
 } from "./constants.js";
-export {
-  readRunHeader,
-  RUN_HEADER_PREFIX,
-  RunHeaderError,
-  SANDBOX_ROOT,
-  withRunHeader,
-  type RunHeader
-} from "./header.js";
+export { SANDBOX_ROOT } from "./workspace.js";
 export {
   AGENT_GID,
   AGENT_HOME,
@@ -40,7 +47,8 @@ export {
   sandboxName,
   sandboxNameFromRuntime,
   sandboxRepoOf,
-  SANDBOX_RUNTIME_KEY
+  SANDBOX_RUNTIME_KEY,
+  sessionSandboxName
 } from "./name.js";
 export {
   DEFAULT_EXEC_TIMEOUT_MS,

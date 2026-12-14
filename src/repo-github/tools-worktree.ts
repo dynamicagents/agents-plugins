@@ -18,7 +18,6 @@ export function worktreeTools(ctx: RepoContext): ToolSet {
   const {
     author,
     bounded,
-    config,
     fetchOrigin,
     logFailure,
     plain,
@@ -61,7 +60,7 @@ export function worktreeTools(ctx: RepoContext): ToolSet {
           .string()
           .optional()
           .describe(
-            "Review what this checkout's own commits add since a ref — e.g. 'origin/main' — the other direction from `ref`. For a branch a sub-agent committed in a worktree you have switched into."
+            "Review what this checkout's own commits add since a ref — e.g. 'origin/main' — the other direction from `ref`."
           ),
         stat: z
           .boolean()
@@ -297,14 +296,6 @@ export function worktreeTools(ctx: RepoContext): ToolSet {
           );
         }
         if (count === "0") {
-          // Where the work went is the host's to say, when it keeps worktrees:
-          // a writing sub-agent's commits are on its worktree's branch.
-          let held: string | undefined;
-          try {
-            held = await config.worktrees?.list();
-          } catch (err) {
-            console.warn("[repo] worktrees.list failed", { err: String(err) });
-          }
           return bounded(
             `refusing to push "${branch}" — ` +
               (exists.success
@@ -312,8 +303,7 @@ export function worktreeTools(ctx: RepoContext): ToolSet {
                 : `it is not a branch in ${dir}, so it would be created at the current commit, and `) +
               `${short} adds no commit the remote does not already have, so the pull ` +
               `request would be empty. Either the change was never committed, or it was ` +
-              `committed on a different branch` +
-              (held ? `.\n\n${held}` : ` — check repo_status and repo_diff.`)
+              `committed on a different branch — check repo_status and repo_diff.`
           );
         }
 
