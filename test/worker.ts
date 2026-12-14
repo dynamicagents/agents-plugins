@@ -25,17 +25,23 @@ import {
 // Its own module, not the barrel: that brings core and Think into this Worker.
 import { githubSandboxEgress } from "../src/repo-github/sandbox-egress.js";
 import { withControlSession } from "../src/sandbox/daemon/composite.js";
-import { sessionAdapter } from "../src/sandbox/daemon/session-adapter.js";
+import {
+  sessionAdapter,
+  type SessionDriver,
+  type SessionSpawn
+} from "../src/sandbox/daemon/session-adapter.js";
 import { claudeCodeDriver } from "../src/claude-code/daemon/index.js";
+import { codexDriver } from "../src/codex/daemon/index.js";
 import { containerFor, fakeOf } from "./sandbox/fake-container.js";
 import { TEST_DEFINITION } from "./sandbox/definition.js";
+import { fakeClaudeSpawn } from "./sandbox/fake-claude.js";
+import { fakeCodexSpawn } from "./sandbox/fake-codex.js";
 import {
   emptyRecord,
-  fakeClaudeSpawn,
   Holds,
   MemoryFs,
   type CliRecord
-} from "./sandbox/fake-claude.js";
+} from "./sandbox/fake-cli.js";
 
 /**
  * The Worker under test.
@@ -369,19 +375,27 @@ export const TEST_HOMES = "/sessions";
 
 /**
  * A session sandbox over a fake container whose daemon serves the real session
- * adapter and the real Claude Code driver, talking to the fake CLI
- * (`./sandbox/fake-claude.ts`). Every container start is a new disk, so a
- * restart has only what the sandbox kept.
+ * adapter and a CLI's real driver, talking to that CLI's fake. Every container
+ * start is a new disk, so a restart has only what the sandbox kept.
  */
-export class TestSessionDO extends HarnessSessionObject {
+abstract class TestSessionBase extends HarnessSessionObject {
+  protected abstract driver(): SessionDriver;
+  protected abstract fakeSpawn(
+    fs: MemoryFs,
+    record: CliRecord,
+    holds: Holds
+  ): SessionSpawn;
+  /** Its binding in `wrangler.jsonc`. */
+  protected abstract binding(): string;
+
   protected override containerFor(ctx: DurableObjectState): Container {
     const cli = cliOf(ctx.id);
     return containerFor(ctx.id, () => {
       const fs = new MemoryFs();
       cli.fs = fs;
       const adapter = sessionAdapter({
-        driver: claudeCodeDriver(),
-        spawn: fakeClaudeSpawn(fs, cli.record, cli.holds),
+        driver: this.driver(),
+        spawn: this.fakeSpawn(fs, cli.record, cli.holds),
         fs,
         fetch: (input, init) => {
           const binding = fakeOf(ctx.id).intercepts.get(SESSION_HOST);
@@ -408,7 +422,7 @@ export class TestSessionDO extends HarnessSessionObject {
   protected sandboxConfig(): SandboxObjectConfig {
     return {
       label: "test-session",
-      adapter: "claude-code",
+      adapter: this.driver().id,
       instance: "lite",
       egress: {
         entrypoint: (
@@ -416,7 +430,7 @@ export class TestSessionDO extends HarnessSessionObject {
             TestSandboxEgress: SandboxObjectConfig["egress"]["entrypoint"];
           }
         ).TestSandboxEgress,
-        self: "TEST_SESSION",
+        self: this.binding(),
         rules: [SESSION_RULE]
       },
       installPlan: { ...DEFAULT_INSTALL_PLAN, overrides: {} }
@@ -457,6 +471,11 @@ export class TestSessionDO extends HarnessSessionObject {
     return cliOf(this.ctx.id).fs?.text(path) ?? null;
   }
 
+  /** When a file on the current container's disk was last written, or `null`. */
+  async diskTime(path: string): Promise<number | null> {
+    return (await cliOf(this.ctx.id).fs?.stat(path))?.mtimeMs ?? null;
+  }
+
   /** Every file on the current container's disk under `dir`. */
   diskFiles(dir: string): string[] {
     return cliOf(this.ctx.id).fs?.under(dir).sort() ?? [];
@@ -482,6 +501,36 @@ export class TestSessionDO extends HarnessSessionObject {
 
   stored(key: string): unknown {
     return this.ctx.storage.kv.get(key);
+  }
+}
+
+/** Claude Code's session, over `./sandbox/fake-claude.ts`. */
+export class TestSessionDO extends TestSessionBase {
+  protected driver(): SessionDriver {
+    return claudeCodeDriver();
+  }
+
+  protected fakeSpawn(fs: MemoryFs, record: CliRecord, holds: Holds) {
+    return fakeClaudeSpawn(fs, record, holds);
+  }
+
+  protected binding(): string {
+    return "TEST_SESSION";
+  }
+}
+
+/** Codex's session, over `./sandbox/fake-codex.ts`. */
+export class TestCodexSessionDO extends TestSessionBase {
+  protected driver(): SessionDriver {
+    return codexDriver();
+  }
+
+  protected fakeSpawn(fs: MemoryFs, record: CliRecord, holds: Holds) {
+    return fakeCodexSpawn(fs, record, holds);
+  }
+
+  protected binding(): string {
+    return "TEST_CODEX_SESSION";
   }
 }
 

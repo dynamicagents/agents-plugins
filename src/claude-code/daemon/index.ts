@@ -13,12 +13,17 @@
  * so they are dropped, but only once the import resolves.
  */
 import type {
+  DriverConnection,
   DriverSignal,
   SessionDriver,
   SessionFs
 } from "../../sandbox/daemon/session-adapter.js";
 import type { RunPrelude } from "../../sandbox/session/wire.js";
-import { SESSION_HOST, SESSION_PATHS } from "../../sandbox/constants.js";
+import {
+  COMPACT_INPUT,
+  SESSION_HOST,
+  SESSION_PATHS
+} from "../../sandbox/constants.js";
 import type { EffortLevel } from "../config.js";
 import {
   parseStream,
@@ -75,22 +80,48 @@ export function claudeCodeDriver(
       argv: argv(options, home, prelude, resume),
       env: sessionEnv(options)
     }),
-    input: (text, id) =>
+    connect
+  };
+}
+
+/**
+ * stream-json needs no handshake, and every line it writes belongs to a run:
+ * one between runs is a turn the CLI started itself, which nobody is waiting
+ * for, so it is not read.
+ */
+function connect(process: { write(line: string): void }): DriverConnection {
+  let current:
+    { run: string; read: (line: string) => DriverSignal[] } | undefined;
+  const input = (text: string, id: string) =>
+    process.write(
       JSON.stringify({
         type: "user",
         message: { role: "user", content: text },
         parent_tool_use_id: null,
         uuid: id
-      }),
+      })
+    );
+  return {
+    input,
+    compact: (id) => input(COMPACT_INPUT, id),
     // `cancel_queued`, or the lines steered in and not yet read run at once as
     // a turn nobody is waiting for.
-    interrupt: (requestId) =>
-      JSON.stringify({
-        type: "control_request",
-        request_id: requestId,
-        request: { subtype: "interrupt", cancel_queued: true }
-      }),
-    reader
+    interrupt: () => {
+      process.write(
+        JSON.stringify({
+          type: "control_request",
+          request_id: `interrupt:${crypto.randomUUID()}`,
+          request: { subtype: "interrupt", cancel_queued: true }
+        })
+      );
+      return [];
+    },
+    ended: () => [],
+    read: (line, run) => {
+      if (run === undefined) return [];
+      if (current?.run !== run) current = { run, read: reader(run) };
+      return current.read(line);
+    }
   };
 }
 

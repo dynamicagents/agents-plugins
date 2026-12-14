@@ -282,6 +282,74 @@ and rotating to another credential after a real `429`. A deployment's smoke test
 It needs `npm` on the PATH, and no credential unless `--live`. It imports the package
 from `dist/`, so the npm script builds first.
 
+## Updating Codex
+
+The `codex` plugin's driver (`src/codex/daemon/index.ts`) and egress rule
+(`src/codex/egress.ts`) are written against one Codex version's app-server and
+traffic: its JSON-RPC methods and items, the configuration keys it honours, the tools
+it offers the model, the backend paths it calls. So the version is pinned the same way:
+`VERIFIED_CODEX_VERSION` (`src/codex/verified.ts`), which a deployment's image installs,
+moves only after `probe:codex` passes on the new version, in the weekly dependency round.
+
+```bash
+npm run probe:codex                  # the registry's latest; stops if already verified
+npm run probe:codex -- <version>     # a version, or any dist-tag
+npm run probe:codex -- --record      # and make it the verified version
+npm run probe:codex -- --live        # ChatGPT itself, on the sign-in in CODEX_AUTH_FILE
+npm run probe:codex -- --keep        # keep the temporary directory, its requests and lines
+```
+
+**What it runs** is what `probe:claude-code` runs, with Codex: the real `sessionAdapter`,
+`codexDriver` and `codexEgress`, over a local proxy, to a fake ChatGPT backend, or with
+`--live` to ChatGPT on the sign-in in an `auth.json` that `codex login` wrote, which the
+probe reads and never prints.
+
+Offline, one session runs: a plain run; an input steered in while a tool runs; one sent
+while the answer streams; an abort with an input folded into the turn; a message Codex
+sends the person mid-turn; a request to remember, whose note syncs; an agent the model
+starts and leaves working, and one it starts before an abort; a new Definition version;
+and `/compact`. The session then moves to a new container twice, the second time with
+nothing new for Codex's memory, and a session whose conversation is gone starts anew.
+`--live` runs the plain run, the new version, the new container and the missing
+conversation.
+
+**It fails when:**
+
+- a line is not JSON-RPC, or a run does not end with the fake's reply;
+- the soul, the memory summary, a skill or the session's own tools do not reach the
+  model, Codex's own question tool is offered, or its agents are not;
+- a steer is not folded into the running turn, an answer being streamed survives an
+  input sent meanwhile, or an abort does not end the turn and leave Codex running and
+  idle;
+- a message Codex sends the person mid-turn does not reach them as text, or becomes the
+  answer;
+- a note the model writes does not reach the identity, or Codex's own files do;
+- an agent left working at the end of a run, or at an abort, is not stopped;
+- a new Definition version does not respawn Codex on the same conversation and compact
+  it so the new soul is sent, or a compaction does not carry Codex's prompt and the
+  deployment's instructions;
+- a new container does not resume the conversation, Codex does not consolidate memory it
+  has not seen, or it consolidates memory it has;
+- a conversation Codex cannot resume is not started anew with a note;
+- a request reaches ChatGPT without the sign-in, with a placeholder, or on a path other
+  than the model and the model list;
+- Codex reports a configuration key the driver writes as unknown.
+
+**What changed is reported, not failed**, as for Claude Code: each endpoint's headers,
+each kind of line's fields and each item type, and the tools the model is offered,
+against the verified version's capture. The report also lists what the egress did not
+forward. It goes in the PR.
+
+**The capture** is `test/fixtures/codex-probe-capture.json`, written with
+`verified.ts` by `--record` and read by `src/codex/daemon/index.spec.ts`. The probe
+writes it; do not edit it by hand.
+
+**A bump is** the same four steps as Claude Code's, with `probe:codex`.
+
+**What it cannot see** is the container: the agent user, the platform's interception,
+how Codex sandboxes its own memory agent on Linux, and how ChatGPT answers what the
+egress forwards for a real account. `--live` covers the last, and spends that account.
+
 ---
 
 ## Copilot reviews a pull request once

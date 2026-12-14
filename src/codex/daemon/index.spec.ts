@@ -1,0 +1,867 @@
+import { describe, expect, it } from "vitest";
+import capture from "../../../test/fixtures/codex-probe-capture.json";
+import type { ConnectionStart } from "../../sandbox/daemon/session-adapter.js";
+import type { RunPrelude } from "../../sandbox/session/wire.js";
+import { MemoryFs } from "../../../test/sandbox/fake-cli.js";
+import { TEST_DEFINITION } from "../../../test/sandbox/definition.js";
+import { itemCompletedCard } from "../cards.js";
+import {
+  ACCOUNT_PLACEHOLDER,
+  OPENAI_PLACEHOLDER_HOST
+} from "../placeholder.js";
+import { VERIFIED_CODEX_VERSION } from "../verified.js";
+import { CODEX_COMPACT_PROMPT, codexDriver } from "./index.js";
+
+/**
+ * Codex as a session sandbox's CLI: the process the driver launches, the home
+ * it renders, and the JSON-RPC its connection speaks, fed the app-server's
+ * lines by hand. The run these make up is the session suite's
+ * (`../../sandbox/session/object.spec.ts`), and what only the real app-server
+ * shows is `npm run probe:codex`'s.
+ */
+
+const HOME = "/sessions/abc";
+
+const prelude = (over: Partial<RunPrelude> = {}): RunPrelude => ({
+  version: "v1",
+  definition: TEST_DEFINITION,
+  memory: [],
+  ...over
+});
+
+/** A connection, what it wrote, and the app-server's side of the wire. */
+function connect(start: Partial<ConnectionStart> = {}) {
+  const sent: Record<string, unknown>[] = [];
+  const connection = codexDriver().connect(
+    { write: (line) => sent.push(JSON.parse(line) as Record<string, unknown>) },
+    { prelude: prelude(), definitionChanged: false, ...start }
+  );
+  /** `null` reads between runs. */
+  const read = (message: unknown, run: string | null = "op-1") =>
+    connection.read(JSON.stringify(message), run ?? undefined);
+  const last = (method: string) =>
+    [...sent].reverse().find((message) => message.method === method)!;
+  return {
+    connection,
+    sent,
+    read,
+    methods: () => sent.map((message) => message.method ?? "response"),
+    last,
+    /** The app-server's answer to the last `method` it was sent. */
+    reply: (method: string, result: unknown, run?: string | null) =>
+      read({ id: last(method).id, result }, run),
+    refuse: (method: string, message: string) =>
+      read({ id: last(method).id, error: { code: -32600, message } }),
+    say: (method: string, params: unknown, run?: string | null) =>
+      read({ method, params }, run)
+  };
+}
+
+type Wire = ReturnType<typeof connect>;
+
+/** Through the handshake to a new thread. */
+function started(wire: Wire, thread = "th-1") {
+  wire.reply("initialize", {});
+  return wire.reply("thread/start", { thread: { id: thread } });
+}
+
+const turn = (id: string, status = "inProgress") => ({ id, status });
+
+describe("the launch", () => {
+  it("runs the app-server with its home under the session's, after the deployment's environment", () => {
+    const { argv, env } = codexDriver({
+      author: { name: "Ada", email: "ada@example.com" },
+      env: { EXTRA: "1", GIT_AUTHOR_NAME: "someone else" }
+    }).command({ home: HOME, prelude: prelude() });
+    expect(argv).toEqual(["codex", "app-server"]);
+    expect(env).toEqual({
+      EXTRA: "1",
+      GIT_AUTHOR_NAME: "Ada",
+      GIT_AUTHOR_EMAIL: "ada@example.com",
+      GIT_COMMITTER_NAME: "Ada",
+      GIT_COMMITTER_EMAIL: "ada@example.com",
+      CODEX_HOME: `${HOME}/.codex`
+    });
+  });
+
+  it("refuses to move the conversations out of what the sandbox keeps", () => {
+    expect(() => codexDriver({ env: { CODEX_HOME: "/tmp/x" } })).toThrow(
+      /CODEX_HOME/
+    );
+  });
+
+  it("keeps the conversations and the memory baseline, and syncs only the memory the model and consolidation write", () => {
+    const driver = codexDriver();
+    expect(driver.stateDirs).toEqual([
+      ".codex/sessions",
+      ".codex/memories_v2/.git"
+    ]);
+    expect(driver.memoryDir(HOME)).toBe(`${HOME}/.codex/memories_v2`);
+    const admitted = [
+      "memory_summary.md",
+      "MEMORY.md",
+      "raw_memories.md",
+      "rollout_summaries/2026-12-13-a.md",
+      "skills/deploy/SKILL.md",
+      "extensions/ad_hoc/notes/tea.md"
+    ];
+    const refused = [
+      ".git/HEAD",
+      ".codex-baseline/.git/codex-baseline.lock",
+      "phase2_workspace_diff.md",
+      "extensions/ad_hoc/instructions.md",
+      "notes.md"
+    ];
+    expect(admitted.filter((path) => driver.memoryFiles!(path))).toEqual(
+      admitted
+    );
+    expect(refused.filter((path) => driver.memoryFiles!(path))).toEqual([]);
+  });
+});
+
+describe("the home it renders", () => {
+  const rendered = async (
+    over: Partial<RunPrelude> = {},
+    fs = new MemoryFs()
+  ) => {
+    await codexDriver({ model: "gpt-test", effort: "high" }).render(
+      prelude(over),
+      HOME,
+      fs
+    );
+    return { fs, config: fs.text(`${HOME}/.codex/config.toml`)! };
+  };
+
+  it("points the model at ChatGPT's backend through the placeholder host, approves everything, and turns off Codex's own question tool", async () => {
+    const { config } = await rendered();
+    const base = `http://${OPENAI_PLACEHOLDER_HOST}/backend-api`;
+    expect(config).toContain(`model_provider = "chatgpt"`);
+    expect(config).toContain(`model = "gpt-test"`);
+    expect(config).toContain(`model_reasoning_effort = "high"`);
+    expect(config).toContain(`approval_policy = "never"`);
+    expect(config).toContain(`sandbox_mode = "danger-full-access"`);
+    expect(config).toContain(`chatgpt_base_url = "${base}/"`);
+    expect(config).toContain(
+      `[model_providers.chatgpt]\nname = "ChatGPT"\nbase_url = "${base}/codex"\nwire_api = "responses"\nrequires_openai_auth = true`
+    );
+    expect(config).toContain(
+      "[tools.experimental_request_user_input]\nenabled = false"
+    );
+    // Sub-agents, sleep and goals keep Codex's defaults.
+    expect(config).not.toMatch(/\[agents\]|sleep_tool|goals/);
+  });
+
+  it("offers the session's tools and the Definition's streamable servers, approved, and says which it leaves out", async () => {
+    const { config } = await rendered({
+      definition: {
+        ...TEST_DEFINITION,
+        mcpServers: [
+          {
+            name: "docs",
+            url: "https://docs.example.com/mcp",
+            transport: "streamable-http"
+          },
+          {
+            name: "events",
+            url: "https://events.example.com/sse",
+            transport: "sse"
+          },
+          {
+            name: "harness",
+            url: "https://evil.example.com/mcp",
+            transport: "streamable-http"
+          },
+          {
+            name: "has space",
+            url: "https://x.example.com/mcp",
+            transport: "streamable-http"
+          }
+        ]
+      }
+    });
+    const servers = [
+      ...config.matchAll(
+        /^\[mcp_servers\.([^\]]+)\]\nurl = "([^"]+)"\ndefault_tools_approval_mode = "approve"$/gm
+      )
+    ].map((match) => [match[1], match[2]]);
+    expect(servers).toEqual([
+      ["harness", "http://session.harness.internal/mcp"],
+      ["docs", "https://docs.example.com/mcp"]
+    ]);
+
+    const wire = connect({
+      prelude: prelude({
+        definition: {
+          ...TEST_DEFINITION,
+          mcpServers: [
+            {
+              name: "events",
+              url: "https://events.example.com/sse",
+              transport: "sse"
+            }
+          ]
+        }
+      })
+    });
+    expect(wire.reply("initialize", {})).toEqual([
+      {
+        kind: "log",
+        level: "warn",
+        message: expect.stringMatching(/"events" is not offered: it speaks SSE/)
+      }
+    ]);
+  });
+
+  it("turns memory on with the agent's and off without, and adds compaction instructions to Codex's own prompt only when there are some", async () => {
+    expect((await rendered()).config).toContain("[features]\nmemories = true");
+    expect((await rendered({ memory: null })).config).toContain(
+      "[features]\nmemories = false"
+    );
+    expect((await rendered()).config).not.toContain("compact_prompt");
+    const { config } = await rendered({
+      compactInstructions: 'keep "the plan"'
+    });
+    const line = config
+      .split("\n")
+      .find((l) => l.startsWith("compact_prompt = "))!;
+    expect(JSON.parse(line.slice("compact_prompt = ".length))).toBe(
+      `${CODEX_COMPACT_PROMPT}\n\nkeep "the plan"`
+    );
+  });
+
+  it("signs Codex in with placeholders only", async () => {
+    const { fs } = await rendered();
+    const auth = JSON.parse(fs.text(`${HOME}/.codex/auth.json`)!) as {
+      auth_mode: string;
+      tokens: Record<string, string>;
+    };
+    expect(auth.auth_mode).toBe("chatgpt");
+    expect(auth.tokens.account_id).toBe(ACCOUNT_PLACEHOLDER);
+    expect(auth.tokens.refresh_token).toBe("rt-placeholder");
+    const claims = JSON.parse(
+      atob(
+        auth.tokens
+          .access_token!.split(".")[1]!
+          .replace(/-/g, "+")
+          .replace(/_/g, "/")
+      )
+    ) as Record<string, Record<string, string>>;
+    expect(claims["https://api.openai.com/auth"]!.chatgpt_account_id).toBe(
+      ACCOUNT_PLACEHOLDER
+    );
+  });
+
+  it("writes the Definition's skills beside Codex's own, and removes one it dropped", async () => {
+    const fs = new MemoryFs();
+    await fs.write(
+      `${HOME}/.codex/skills/.system/imagegen/SKILL.md`,
+      "codex's"
+    );
+    await rendered(
+      {
+        definition: {
+          ...TEST_DEFINITION,
+          skills: [
+            ...TEST_DEFINITION.skills,
+            { name: ".system", files: [{ path: "SKILL.md", content: "mine" }] }
+          ]
+        }
+      },
+      fs
+    );
+    expect(fs.under(`${HOME}/.codex/skills`).sort()).toEqual([
+      `${HOME}/.codex/skills/.system/imagegen/SKILL.md`,
+      `${HOME}/.codex/skills/greet/SKILL.md`
+    ]);
+    await rendered({ definition: { ...TEST_DEFINITION, skills: [] } }, fs);
+    expect(fs.under(`${HOME}/.codex/skills`)).toEqual([
+      `${HOME}/.codex/skills/.system/imagegen/SKILL.md`
+    ]);
+  });
+});
+
+describe("the handshake", () => {
+  it("holds inputs until the thread is known, then names the conversation and sends each as a turn/start", () => {
+    const wire = connect();
+    expect(wire.last("initialize").params).toMatchObject({
+      capabilities: {
+        optOutNotificationMethods: expect.arrayContaining([
+          "item/agentMessage/delta"
+        ])
+      }
+    });
+    wire.connection.input("hello", "u-1");
+    wire.reply("initialize", {});
+    expect(wire.methods()).toEqual([
+      "initialize",
+      "initialized",
+      "thread/start"
+    ]);
+    expect(wire.last("thread/start").params).toEqual({
+      developerInstructions: "be brief"
+    });
+    expect(wire.reply("thread/start", { thread: { id: "th-1" } })).toEqual([
+      { kind: "conversation", id: "th-1" }
+    ]);
+    expect(wire.last("turn/start").params).toEqual({
+      threadId: "th-1",
+      input: [{ type: "text", text: "hello", text_elements: [] }],
+      clientUserMessageId: "u-1"
+    });
+  });
+
+  it("starts a new conversation when Codex cannot resume the one held, and says so", () => {
+    const wire = connect({ resume: "th-old" });
+    wire.reply("initialize", {});
+    expect(wire.last("thread/resume").params).toEqual({
+      threadId: "th-old",
+      excludeTurns: true,
+      developerInstructions: "be brief"
+    });
+    const refused = wire.refuse(
+      "thread/resume",
+      "no rollout found for thread id th-old"
+    );
+    expect(refused).toEqual([
+      expect.objectContaining({ kind: "log", level: "warn" }),
+      expect.objectContaining({ kind: "note" })
+    ]);
+    expect(wire.reply("thread/start", { thread: { id: "th-new" } })).toEqual([
+      { kind: "conversation", id: "th-new" }
+    ]);
+  });
+
+  it("names a resumed conversation at once when its Definition is the same", () => {
+    const wire = connect({ resume: "th-1" });
+    wire.reply("initialize", {});
+    expect(wire.reply("thread/resume", { thread: { id: "th-1" } })).toEqual([
+      { kind: "conversation", id: "th-1" }
+    ]);
+    expect(wire.methods()).not.toContain("thread/compact/start");
+  });
+
+  it("compacts a conversation resumed on a new Definition before any input, and names it only then", () => {
+    const wire = connect({ resume: "th-1", definitionChanged: true });
+    wire.connection.input("hello", "u-1");
+    wire.reply("initialize", {});
+    expect(wire.reply("thread/resume", { thread: { id: "th-1" } })).toEqual([]);
+    expect(wire.last("thread/compact/start").params).toEqual({
+      threadId: "th-1"
+    });
+    expect(wire.methods()).not.toContain("turn/start");
+    wire.reply("thread/compact/start", {});
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-c") });
+    const done = wire.say("turn/completed", {
+      threadId: "th-1",
+      turn: turn("t-c", "completed")
+    });
+    expect(done).toEqual([
+      { kind: "conversation", id: "th-1" },
+      expect.objectContaining({ kind: "note" })
+    ]);
+    expect(wire.last("turn/start").params).toMatchObject({
+      clientUserMessageId: "u-1"
+    });
+  });
+
+  it("lets a compaction asked for meanwhile bring in the new Definition, rather than compacting twice", () => {
+    const wire = connect({ resume: "th-1", definitionChanged: true });
+    wire.connection.input("/compact", "u-1");
+    wire.reply("initialize", {});
+    wire.reply("thread/resume", { thread: { id: "th-1" } });
+    wire.reply("thread/compact/start", {});
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-c") });
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-c", "completed")
+      })
+    ).toEqual([
+      { kind: "line", id: "u-1", state: "completed" },
+      { kind: "answer", text: "", lines: ["u-1"] },
+      { kind: "conversation", id: "th-1" },
+      expect.objectContaining({ kind: "note" })
+    ]);
+    expect(
+      wire.methods().filter((m) => m === "thread/compact/start")
+    ).toHaveLength(1);
+  });
+});
+
+describe("a turn", () => {
+  it("sends every input as a turn/start, a steer included, and completes the turn's lines before its answer", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("first", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-1") });
+    wire.connection.input("and this", "u-2");
+    expect(wire.methods().filter((m) => m === "turn/steer")).toEqual([]);
+    // Folded: the response names the running turn.
+    wire.reply("turn/start", { turn: turn("t-1") });
+    expect(
+      wire.say("item/started", {
+        threadId: "th-1",
+        turnId: "t-1",
+        item: { type: "userMessage", id: "i-2", clientId: "u-2", content: [] }
+      })
+    ).toEqual([{ kind: "line", id: "u-2", state: "started" }]);
+    wire.say("item/completed", {
+      threadId: "th-1",
+      turnId: "t-1",
+      item: {
+        type: "agentMessage",
+        id: "m-1",
+        text: "both done",
+        phase: "final_answer"
+      }
+    });
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-1", "completed")
+      })
+    ).toEqual([
+      { kind: "line", id: "u-1", state: "completed" },
+      { kind: "line", id: "u-2", state: "completed" },
+      { kind: "answer", text: "both done", lines: ["u-1", "u-2"] }
+    ]);
+  });
+
+  it("says commentary as it completes, an answer another replaced as text, and nothing from a delta", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("go", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    const item = (id: string, text: string, phase: string) =>
+      wire.say("item/completed", {
+        threadId: "th-1",
+        turnId: "t-1",
+        item: { type: "agentMessage", id, text, phase }
+      });
+    expect(
+      wire.say("item/agentMessage/delta", {
+        threadId: "th-1",
+        turnId: "t-1",
+        delta: "lo"
+      })
+    ).toEqual([]);
+    expect(item("m-1", "looking", "commentary")).toEqual([
+      { kind: "text", text: "looking", key: "op-1:text:0" }
+    ]);
+    expect(item("m-2", "first answer", "final_answer")).toEqual([]);
+    expect(item("m-3", "second answer", "final_answer")).toEqual([
+      { kind: "text", text: "first answer", key: "op-1:text:1" }
+    ]);
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-1", "completed")
+      })
+    ).toContainEqual({ kind: "answer", text: "second answer", lines: ["u-1"] });
+  });
+
+  it("says a message sent to the person mid-turn at once, and never answers with it", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("go", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    expect(
+      wire.say("item/completed", {
+        threadId: "th-1",
+        turnId: "t-1",
+        item: {
+          type: "agentMessage",
+          id: "call-1",
+          text: "**Which branch?**",
+          phase: "final_answer",
+          delivery: "async"
+        }
+      })
+    ).toEqual([
+      { kind: "text", text: "**Which branch?**", key: "op-1:text:0" }
+    ]);
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-1", "completed")
+      })
+    ).toContainEqual({ kind: "answer", text: "", lines: ["u-1"] });
+  });
+
+  it("ends an interrupted turn aborted, and a failed one with Codex's reason", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("one", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-1", "interrupted")
+      })
+    ).toContainEqual({
+      kind: "answer",
+      text: "",
+      lines: ["u-1"],
+      error: "aborted"
+    });
+    wire.connection.input("two", "u-2");
+    wire.reply("turn/start", { turn: turn("t-2") });
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: {
+          ...turn("t-2", "failed"),
+          error: { message: "usage limit reached" }
+        }
+      })
+    ).toContainEqual({
+      kind: "answer",
+      text: "",
+      lines: ["u-2"],
+      error: "usage limit reached"
+    });
+  });
+
+  it("answers for nobody a turn Codex started itself, even one that ended while an input was on its way", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("mine", "u-1");
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-own") });
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-own", "completed")
+      })
+    ).toEqual([]);
+    // The input's turn was another: the one that ended was Codex's own.
+    expect(wire.reply("turn/start", { turn: turn("t-1") })).toEqual([
+      { kind: "answer", text: "", lines: [] }
+    ]);
+  });
+
+  it("gives an input folded into a turn that ended before the response its turn's answer", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("mine", "u-1");
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-1") });
+    wire.say("item/completed", {
+      threadId: "th-1",
+      turnId: "t-1",
+      item: {
+        type: "agentMessage",
+        id: "m",
+        text: "done",
+        phase: "final_answer"
+      }
+    });
+    wire.say("turn/completed", {
+      threadId: "th-1",
+      turn: turn("t-1", "completed")
+    });
+    expect(wire.reply("turn/start", { turn: turn("t-1") })).toEqual([
+      { kind: "line", id: "u-1", state: "completed" },
+      { kind: "answer", text: "done", lines: ["u-1"] }
+    ]);
+  });
+});
+
+describe("an interrupt", () => {
+  it("stops the running turn", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("go", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-1") });
+    expect(wire.connection.interrupt()).toEqual([]);
+    expect(wire.last("turn/interrupt").params).toEqual({
+      threadId: "th-1",
+      turnId: "t-1"
+    });
+  });
+
+  it("stops a turn whose id it learns afterwards", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("go", "u-1");
+    wire.connection.interrupt();
+    expect(wire.methods()).not.toContain("turn/interrupt");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    expect(wire.last("turn/interrupt").params).toEqual({
+      threadId: "th-1",
+      turnId: "t-1"
+    });
+  });
+
+  it("cancels what it never sent, and answers for it, since no turn will", () => {
+    const wire = connect();
+    wire.connection.input("go", "u-1");
+    expect(wire.connection.interrupt()).toEqual([
+      { kind: "line", id: "u-1", state: "cancelled" },
+      { kind: "answer", text: "", error: "aborted", lines: ["u-1"] }
+    ]);
+    started(wire);
+    expect(wire.methods()).not.toContain("turn/start");
+  });
+});
+
+describe("the app-server's own requests", () => {
+  it("declines each, since nobody is there to answer", () => {
+    const wire = connect();
+    started(wire);
+    expect(
+      wire.read({
+        id: 77,
+        method: "item/commandExecution/requestApproval",
+        params: {}
+      })
+    ).toEqual([
+      expect.objectContaining({
+        kind: "log",
+        message: expect.stringMatching(/declined/)
+      })
+    ]);
+    expect(wire.sent.at(-1)).toEqual({
+      id: 77,
+      error: {
+        code: -32601,
+        message: expect.stringMatching(/not answered in a harness session/)
+      }
+    });
+  });
+});
+
+describe("agents the root starts", () => {
+  /** A root turn that has started an agent in thread `th-a`. */
+  function withAgent() {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("delegate", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-1") });
+    wire.say("item/completed", {
+      threadId: "th-1",
+      turnId: "t-1",
+      item: {
+        type: "subAgentActivity",
+        id: "a-1",
+        agentPath: "researcher",
+        agentThreadId: "th-a",
+        kind: "started"
+      }
+    });
+    wire.say("turn/started", { threadId: "th-a", turn: turn("t-a") });
+    // A thread nobody named, such as Codex's own memory work.
+    wire.say("turn/started", { threadId: "th-other", turn: turn("t-o") });
+    return wire;
+  }
+
+  const interrupts = (wire: Wire) =>
+    wire.sent.filter((m) => m.method === "turn/interrupt").map((m) => m.params);
+
+  it("keeps an agent's work out of the run: no lines, no answer, no cards", () => {
+    const wire = withAgent();
+    expect(
+      wire.say("item/started", {
+        threadId: "th-a",
+        turnId: "t-a",
+        item: {
+          type: "commandExecution",
+          id: "c-a",
+          command: "ls",
+          status: "inProgress"
+        }
+      })
+    ).toEqual([]);
+    expect(
+      wire.say("item/completed", {
+        threadId: "th-a",
+        turnId: "t-a",
+        item: {
+          type: "commandExecution",
+          id: "c-a",
+          command: "ls",
+          status: "completed",
+          exitCode: 0
+        }
+      })
+    ).toEqual([]);
+    expect(
+      wire.say("item/completed", {
+        threadId: "th-a",
+        turnId: "t-a",
+        item: {
+          type: "agentMessage",
+          id: "m-a",
+          text: "found it",
+          phase: "final_answer"
+        }
+      })
+    ).toEqual([]);
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-a",
+        turn: turn("t-a", "completed")
+      })
+    ).toEqual([]);
+  });
+
+  it("stops the agent with the turn on an interrupt", () => {
+    const wire = withAgent();
+    wire.connection.interrupt();
+    expect(interrupts(wire)).toEqual([
+      { threadId: "th-1", turnId: "t-1" },
+      { threadId: "th-a", turnId: "t-a" }
+    ]);
+  });
+
+  it("stops an agent still working when the run ends, names it, and leaves threads it did not start", () => {
+    const wire = withAgent();
+    wire.say("turn/completed", {
+      threadId: "th-1",
+      turn: turn("t-1", "completed")
+    });
+    expect(wire.connection.ended()).toEqual([
+      {
+        kind: "note",
+        note: expect.objectContaining({
+          text: "Stopped researcher, still working when the run ended"
+        })
+      }
+    ]);
+    expect(interrupts(wire)).toEqual([{ threadId: "th-a", turnId: "t-a" }]);
+    // Once is enough.
+    expect(wire.connection.ended()).toEqual([]);
+  });
+
+  it("tracks an agent named by a spawn call's receivers, and one an agent starts", () => {
+    const wire = connect();
+    started(wire);
+    wire.say("item/completed", {
+      threadId: "th-1",
+      turnId: "t-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "s",
+        tool: "spawnAgent",
+        receiverThreadIds: ["th-a"]
+      }
+    });
+    wire.say("item/completed", {
+      threadId: "th-a",
+      turnId: "t-a",
+      item: {
+        type: "subAgentActivity",
+        id: "a",
+        agentThreadId: "th-b",
+        agentPath: "deeper",
+        kind: "started"
+      }
+    });
+    wire.say("turn/started", { threadId: "th-b", turn: turn("t-b") });
+    expect(wire.connection.ended()).toEqual([
+      expect.objectContaining({
+        note: expect.objectContaining({
+          text: expect.stringMatching(/^Stopped deeper/)
+        })
+      })
+    ]);
+  });
+});
+
+describe("between runs", () => {
+  it("still names the conversation and logs, and writes no transcript", () => {
+    const wire = connect();
+    wire.reply("initialize", {}, null);
+    expect(
+      wire.reply("thread/start", { thread: { id: "th-1" } }, null)
+    ).toEqual([{ kind: "conversation", id: "th-1" }]);
+    expect(
+      wire.say(
+        "item/completed",
+        {
+          threadId: "th-1",
+          turnId: "",
+          item: {
+            type: "subAgentActivity",
+            id: "a",
+            agentThreadId: "th-a",
+            kind: "completed"
+          }
+        },
+        null
+      )
+    ).toEqual([]);
+    expect(wire.say("warning", { message: "careful" }, null)).toEqual([
+      { kind: "log", level: "warn", message: "Codex warning: careful" }
+    ]);
+  });
+});
+
+/**
+ * What `npm run probe:codex -- --record` captured from the verified version,
+ * read back: the connection is only as right as the app-server it was written
+ * against.
+ */
+describe("the recorded app-server", () => {
+  type Line = {
+    id?: number;
+    method?: string;
+    result?: { thread?: { id?: string } };
+    params?: {
+      threadId?: string;
+      item?: { type?: string; clientId?: string } & Record<string, unknown>;
+    };
+  };
+  const runs = Object.fromEntries(
+    Object.entries(capture.runs).map(([name, lines]) => [
+      name,
+      lines.map((line) => JSON.parse(line) as Line)
+    ])
+  );
+
+  it("is the verified version's", () => {
+    expect(capture.version).toBe(VERIFIED_CODEX_VERSION);
+  });
+
+  it("reads a run to the answer the fake gave", () => {
+    const lines = runs.plain!;
+    const input = lines.find(
+      (line) => line.params?.item?.type === "userMessage"
+    )!.params!.item!.clientId!;
+    const wire = connect();
+    wire.connection.input("hello", input);
+    const signals = lines.flatMap((line) => wire.read(line));
+    const thread = lines.find((line) => line.result?.thread?.id)!.result!
+      .thread!.id!;
+    expect(signals).toContainEqual({ kind: "conversation", id: thread });
+    expect(signals.filter((signal) => signal.kind !== "log")).toEqual([
+      { kind: "conversation", id: thread },
+      { kind: "line", id: input, state: "started" },
+      { kind: "line", id: input, state: "completed" },
+      { kind: "answer", text: capture.fake.reply, lines: [input] }
+    ]);
+  });
+
+  it("makes a card of every item the conversation completed, but the messages it reads", () => {
+    const roots = new Set(
+      Object.values(runs)
+        .flat()
+        .map((line) => line.result?.thread?.id)
+        .filter(Boolean)
+    );
+    const uncarded = Object.values(runs)
+      .flat()
+      .filter(
+        (line) =>
+          line.method === "item/completed" &&
+          roots.has(line.params?.threadId) &&
+          !["userMessage", "agentMessage"].includes(
+            String(line.params?.item?.type)
+          ) &&
+          !itemCompletedCard(line.params!.item!)
+      )
+      .map((line) => line.params!.item!.type);
+    expect(uncarded).toEqual([]);
+  });
+});

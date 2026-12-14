@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunPrelude } from "../../sandbox/session/wire.js";
-import { MemoryFs } from "../../../test/sandbox/fake-claude.js";
+import { MemoryFs } from "../../../test/sandbox/fake-cli.js";
 import { TEST_DEFINITION } from "../../../test/sandbox/definition.js";
 import {
   ANTHROPIC_PLACEHOLDER_HOST,
@@ -97,21 +97,55 @@ describe("the launch", () => {
 });
 
 describe("the lines it writes", () => {
-  it("writes an input as a user line under the id its state comes back by", () => {
-    expect(JSON.parse(claudeCodeDriver().input("hello", "u-1"))).toEqual({
-      type: "user",
-      message: { role: "user", content: "hello" },
-      parent_tool_use_id: null,
-      uuid: "u-1"
-    });
+  const written = () => {
+    const lines: unknown[] = [];
+    const connection = claudeCodeDriver().connect(
+      { write: (line) => lines.push(JSON.parse(line)) },
+      { prelude: prelude(), definitionChanged: false }
+    );
+    return { lines, connection };
+  };
+
+  it("writes an input as a user line under the id its state comes back by, and a compaction as /compact", () => {
+    const { lines, connection } = written();
+    connection.input("hello", "u-1");
+    connection.compact("u-2");
+    expect(lines).toEqual([
+      {
+        type: "user",
+        message: { role: "user", content: "hello" },
+        parent_tool_use_id: null,
+        uuid: "u-1"
+      },
+      {
+        type: "user",
+        message: { role: "user", content: "/compact" },
+        parent_tool_use_id: null,
+        uuid: "u-2"
+      }
+    ]);
   });
 
   it("interrupts with every queued line cancelled", () => {
-    expect(JSON.parse(claudeCodeDriver().interrupt("int-1"))).toEqual({
-      type: "control_request",
-      request_id: "int-1",
-      request: { subtype: "interrupt", cancel_queued: true }
-    });
+    const { lines, connection } = written();
+    connection.interrupt();
+    expect(lines).toEqual([
+      {
+        type: "control_request",
+        request_id: expect.stringMatching(/^interrupt:/),
+        request: { subtype: "interrupt", cancel_queued: true }
+      }
+    ]);
+  });
+
+  it("reads nothing between runs: a turn the CLI started itself answers nobody", () => {
+    const { connection } = written();
+    expect(
+      connection.read(
+        line({ type: "system", subtype: "init", session_id: "sess-1" }),
+        undefined
+      )
+    ).toEqual([]);
   });
 });
 
@@ -268,8 +302,11 @@ describe("the home it renders", () => {
 
 describe("the reader", () => {
   const read = (lines: unknown[], prefix = "op-1") => {
-    const reader = claudeCodeDriver().reader(prefix);
-    return lines.flatMap((value) => reader(line(value)));
+    const connection = claudeCodeDriver().connect(
+      { write: () => {} },
+      { prelude: prelude(), definitionChanged: false }
+    );
+    return lines.flatMap((value) => connection.read(line(value), prefix));
   };
 
   it("reports the conversation, each line's state, and the turn's answer", () => {

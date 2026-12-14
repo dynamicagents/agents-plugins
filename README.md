@@ -74,6 +74,7 @@ plugin to the tools an install names.
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
 | [`/browser`](src/browser/)         | Drive a persistent browser by writing code, over Browser Run                                              | `BROWSER` (paid plan), `LOADER`                    |
 | [`/claude-code`](src/claude-code/) | A harness whose sessions are a long-lived Claude Code, one sandbox per context                            | one or more `claude setup-token` credentials       |
+| [`/codex`](src/codex/)             | A harness whose sessions are a long-lived Codex, signed in to ChatGPT, one sandbox per context            | a ChatGPT sign-in                                  |
 | [`/computer`](src/computer/)       | An agent's tools over a sandbox — `exec`, `grep`, `edit` — and the workspace Think's file tools use       | a `/sandbox` object                                |
 | [`/repo-github`](src/repo-github/) | Clone, commit, push a branch, open a pull request on GitHub — over any container                          | `GITHUB_TOKEN`, or one per owner                   |
 | [`/sandbox`](src/sandbox/)         | A container whose disk is the checkout, driven from a Durable Object through `agents`' `ContainerHarness` | `@cloudflare/sandbox`, an image running its daemon |

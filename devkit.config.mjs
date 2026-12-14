@@ -55,7 +55,15 @@ export default {
       // A session sandbox: its object, its harness and its egress rule.
       "./claude-code": ["./sandbox"],
       // The Claude Code CLI as a sandbox daemon's driver, with this plugin's parser and cards.
-      "./claude-code/daemon": ["./claude-code", "./sandbox", "./sandbox/daemon"]
+      "./claude-code/daemon": [
+        "./claude-code",
+        "./sandbox",
+        "./sandbox/daemon"
+      ],
+      // A session sandbox: its object, its harness and its egress rule.
+      "./codex": ["./sandbox"],
+      // The Codex app-server as a sandbox daemon's driver, with this plugin's cards.
+      "./codex/daemon": ["./codex", "./sandbox", "./sandbox/daemon"]
     },
 
     /**

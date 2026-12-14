@@ -19,6 +19,8 @@ const bindings = env as unknown as {
   TEST_SANDBOX_HTTPS: DurableObjectNamespace<TestSandboxHttpsDO>;
   TEST_SANDBOX_GIT: DurableObjectNamespace<TestSandboxGitDO>;
   TEST_SESSION: DurableObjectNamespace<TestSessionDO>;
+  // The same surface as `TestSessionDO`, over Codex's driver and fake.
+  TEST_CODEX_SESSION: DurableObjectNamespace<TestSessionDO>;
   TEST_IDENTITY: DurableObjectNamespace<TestIdentity>;
 };
 
@@ -32,16 +34,24 @@ export const { freshStub: freshGitSandbox } = makeDoHelpers<TestSandboxGitDO>(
   bindings.TEST_SANDBOX_GIT
 );
 
+/** Which CLI a session sandbox runs: each binds its own test object. */
+export type TestCli = "claude-code" | "codex";
+
 /**
  * A session sandbox for a fresh identity and context, named as a step agent's
  * harness names it, with the identity it reports to.
  */
-export async function freshSession(label: string) {
+export async function freshSession(
+  label: string,
+  cli: TestCli = "claude-code"
+) {
   const identityName = `identity:${label}:${crypto.randomUUID()}`;
   const contextId = `context:${crypto.randomUUID()}`;
   const reportTo = { binding: "TEST_IDENTITY", name: identityName };
   const name = await sessionSandboxName(reportTo, contextId);
-  const stub = bindings.TEST_SESSION.getByName(name);
+  const stub = (
+    cli === "codex" ? bindings.TEST_CODEX_SESSION : bindings.TEST_SESSION
+  ).getByName(name);
   const identity = await getAgentByName(bindings.TEST_IDENTITY, identityName);
   return {
     stub,
