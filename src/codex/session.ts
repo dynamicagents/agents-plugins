@@ -5,6 +5,9 @@ import {
   type SandboxHarnessOptions
 } from "../sandbox/session/harness.js";
 
+/** This harness's `kind`, which an identity it serves is kept on. */
+const CODEX_HARNESS = "codex";
+
 /**
  * A context's Codex session, in a sandbox of its own. A deployment subclasses
  * it with its sandbox config, whose `egress.rules` carry
@@ -16,6 +19,8 @@ export abstract class CodexSession<
 > extends HarnessSessionObject<Env> {}
 
 /** Core's `Harness` over a deployment's {@link CodexSession} sandboxes: what its step agent's `harness()` returns. */
-export function codexHarness(options: SandboxHarnessOptions): Harness {
-  return sandboxHarness(options);
+export function codexHarness(
+  options: Omit<SandboxHarnessOptions, "kind">
+): Harness {
+  return sandboxHarness({ ...options, kind: CODEX_HARNESS });
 }

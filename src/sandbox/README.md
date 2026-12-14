@@ -91,9 +91,11 @@ a sandbox for a sub-agent reads it from there. `sandboxExec` is the shell other 
 
 `HarnessSessionObject` is a sandbox that is one context's core `HarnessSession`: a deployment
 subclasses it, or a CLI's own subclass of it such as `/claude-code`'s `ClaudeCodeSession`, and its
-step agent's `harness()` returns `sandboxHarness({ namespace, identity })`, which reaches each
+step agent's `harness()` returns `sandboxHarness({ kind, namespace, identity })`, which reaches each
 context's sandbox by `sessionSandboxName(identity, contextId)`, `identity` being the step agent's
-binding and name. Its RPCs are the session's: `submit`,
+binding and name. `kind` names the CLI, such as `/claude-code`'s `claude-code`, and core keeps an
+identity on the first kind that serves it ("An agent stays on its harness", in core's README).
+Its RPCs are the session's: `submit`,
 `abort`, `ask`, `events` and `compact`; and what its container reaches through `sessionEgress`:
 `runPrelude`, `commitMemory`, `toolScope` and `readSessionFile`.
 
