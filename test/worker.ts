@@ -476,6 +476,11 @@ abstract class TestSessionBase extends HarnessSessionObject {
     return (await cliOf(this.ctx.id).fs?.stat(path))?.mtimeMs ?? null;
   }
 
+  /** Write a file on the current container's disk, as a CLI's own work between runs does. */
+  async diskWrite(path: string, text: string): Promise<void> {
+    await cliOf(this.ctx.id).fs?.write(path, text);
+  }
+
   /** Every file on the current container's disk under `dir`. */
   diskFiles(dir: string): string[] {
     return cliOf(this.ctx.id).fs?.under(dir).sort() ?? [];

@@ -80,7 +80,7 @@ with the session: its git baseline is mirrored with the conversation, so a new
 container whose folder matches what Codex last consolidated starts no consolidation,
 and one with something new starts one. Consolidation runs beside the runs, at a
 process's start; what it writes goes back to the identity at the end of the run then
-open, or of the next one.
+open, or at the start of the next, before the identity's memory is rendered over it.
 
 ## The sign-in never enters the container
 

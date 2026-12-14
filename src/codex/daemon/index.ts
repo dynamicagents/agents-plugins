@@ -15,7 +15,8 @@ import type {
   DriverConnection,
   DriverSignal,
   SessionDriver,
-  SessionFs
+  SessionFs,
+  SessionProcess
 } from "../../sandbox/daemon/session-adapter.js";
 import type { RunPrelude } from "../../sandbox/session/wire.js";
 import {
@@ -298,6 +299,7 @@ const FINISHED_KEPT = 32;
  * does the end of the run, since nothing would record its work after that.
  */
 class CodexConnection implements DriverConnection {
+  readonly #process: SessionProcess;
   readonly #write: (line: string) => void;
   readonly #start: ConnectionStart;
   #next = 1;
@@ -322,8 +324,10 @@ class CodexConnection implements DriverConnection {
   readonly #unclaimed = new Map<string, DriverSignal>();
   /** An interrupt that came before the turn it stops was known. */
   #interruptWanted = false;
-  /** Threads the root started as its agents, or one of them did, by thread id. */
-  readonly #helpers = new Map<string, { name?: string }>();
+  /** The last run was stopped or has ended: an agent turn starting now is not its work. */
+  #over = false;
+  /** Threads the root started as its agents, or one of them did, by thread id, with the run that started each. */
+  readonly #helpers = new Map<string, { name?: string; run?: string }>();
   /** Every other thread's running turn, by thread id. */
   readonly #running = new Map<string, { turn: string; stopping: boolean }>();
   /** What the transcript entries of the run being read are keyed under. */
@@ -335,7 +339,8 @@ class CodexConnection implements DriverConnection {
   /** Said with the next line read. */
   readonly #notices: DriverSignal[] = [];
 
-  constructor(process: { write(line: string): void }, start: ConnectionStart) {
+  constructor(process: SessionProcess, start: ConnectionStart) {
+    this.#process = process;
     this.#write = (line) => process.write(line);
     this.#start = start;
     for (const why of servers(start.prelude).skipped)
@@ -352,24 +357,23 @@ class CodexConnection implements DriverConnection {
       },
       (_, error) => {
         if (error)
-          return [
-            {
-              kind: "log",
-              level: "error",
-              message: `Codex refused the handshake: ${error}`
-            }
-          ];
+          return this.#unusable(`Codex refused the handshake: ${error}`);
         this.#notify("initialized");
         return this.#open();
       }
     );
   }
 
+  // An input comes from a run that is neither stopped nor over: the adapter
+  // folds none into a run being stopped, and sends the next run's after this
+  // one's end.
   input(text: string, id: string): void {
+    this.#over = false;
     this.#send({ kind: "input", text, id });
   }
 
   compact(id: string): void {
+    this.#over = false;
     this.#send({ kind: "compact", id });
   }
 
@@ -381,14 +385,15 @@ class CodexConnection implements DriverConnection {
     const refreshing =
       this.#compaction?.refresh === true &&
       this.#compaction.turn === this.#turn;
-    if (this.#turn && !refreshing && this.#thread) {
-      this.#interruptTurn(this.#thread, this.#turn);
-    } else if (
+    const stopping = this.#turn !== undefined && !refreshing && this.#thread;
+    if (stopping) this.#interruptTurn(this.#thread!, this.#turn!);
+    // An input on its way may yet start a turn of its own, once this one ends.
+    if (
       this.#inFlight.size > 0 ||
       (this.#compaction?.id !== undefined && !this.#compaction.turn)
     ) {
       this.#interruptWanted = true;
-    } else if (dropped.length > 0) {
+    } else if (!stopping && dropped.length > 0) {
       // Nothing of the run reached Codex, so no turn will end to say so.
       signals.push({
         kind: "answer",
@@ -397,12 +402,14 @@ class CodexConnection implements DriverConnection {
         lines: dropped.map((op) => op.id)
       });
     }
+    this.#over = true;
     this.#stopHelpers();
     return signals;
   }
 
   ended(): DriverSignal[] {
     this.#interruptWanted = false;
+    this.#over = true;
     return this.#stopHelpers()
       .map((name) =>
         this.#noted({
@@ -547,12 +554,19 @@ class CodexConnection implements DriverConnection {
     }
     if (compaction?.refresh) {
       if (error) {
-        // Unnamed, the next process tries again.
-        signals.push({
-          kind: "log",
-          level: "warn",
-          message: `the conversation keeps its old soul: ${error}`
-        });
+        // Unnamed, so the adapter replaces this process at the next run, which
+        // tries again. This run goes on, on the Definition it had.
+        signals.push(
+          {
+            kind: "log",
+            level: "warn",
+            message: `the conversation keeps its old soul: ${error}`
+          },
+          ...this.#noted({
+            text: "Could not compact the conversation to apply the agent's new Definition, so this run keeps the one it had",
+            detail: { title: "Session", status: "error" }
+          })
+        );
       } else {
         signals.push(
           { kind: "conversation", id: this.#thread! },
@@ -613,33 +627,42 @@ class CodexConnection implements DriverConnection {
   #startThread(before: DriverSignal[]): DriverSignal[] {
     this.#request("thread/start", this.#soul(), (result, error) => {
       const thread = str(record(result.thread).id);
-      if (error || !thread) {
-        const failed = this.#held.splice(0);
-        const why = `Codex could not start a conversation: ${error ?? "no thread in its answer"}`;
-        return [
-          { kind: "log", level: "error", message: why },
-          ...failed.map((op): DriverSignal => ({
-            kind: "line",
-            id: op.id,
-            state: "completed"
-          })),
-          ...(failed.length > 0
-            ? [
-                {
-                  kind: "answer" as const,
-                  text: "",
-                  error: why,
-                  lines: failed.map((op) => op.id)
-                }
-              ]
-            : [])
-        ];
-      }
+      if (error || !thread)
+        return this.#unusable(
+          `Codex could not start a conversation: ${error ?? "no thread in its answer"}`
+        );
       this.#thread = thread;
       this.#blocked = false;
       return [{ kind: "conversation", id: thread }, ...this.#flush()];
     });
     return before;
+  }
+
+  /**
+   * No thread to send anything to: what waits is answered with `why`, and the
+   * process is ended so that the next run starts another rather than wait here.
+   */
+  #unusable(why: string): DriverSignal[] {
+    const failed = this.#held.splice(0);
+    this.#process.kill();
+    return [
+      { kind: "log", level: "error", message: why },
+      ...failed.map((op): DriverSignal => ({
+        kind: "line",
+        id: op.id,
+        state: "completed"
+      })),
+      ...(failed.length > 0
+        ? [
+            {
+              kind: "answer" as const,
+              text: "",
+              error: why,
+              lines: failed.map((op) => op.id)
+            }
+          ]
+        : [])
+    ];
   }
 
   #soul(): { developerInstructions?: string } {
@@ -659,7 +682,7 @@ class CodexConnection implements DriverConnection {
         if (!thread || !turn) return [];
         if (!root) {
           this.#running.set(thread, { turn, stopping: false });
-          return [];
+          return this.#stopIfLate(thread);
         }
         this.#turn = turn;
         this.#turnOf(turn);
@@ -812,30 +835,64 @@ class CodexConnection implements DriverConnection {
     turn: string | undefined
   ): DriverSignal[] {
     // The agents the root starts, and the ones they start in turn.
-    if (root || this.#helpers.has(thread ?? "")) this.#learnHelpers(item);
-    if (!root) return [];
-    if (item.type === "agentMessage") return this.#said(item, turn);
-    if (item.type === "userMessage") return [];
+    const stopped =
+      root || this.#helpers.has(thread ?? "") ? this.#learnHelpers(item) : [];
+    if (!root) return stopped;
+    if (item.type === "agentMessage")
+      return [...stopped, ...this.#said(item, turn)];
+    if (item.type === "userMessage") return stopped;
     const card = itemCompletedCard(item);
-    return card ? this.#noted(card) : [];
+    return card ? [...stopped, ...this.#noted(card)] : stopped;
   }
 
-  #learnHelpers(item: Item): void {
+  #learnHelpers(item: Item): DriverSignal[] {
+    const run = this.#keys.run;
+    const learnt: string[] = [];
     if (item.type === "subAgentActivity") {
       const thread = str(item.agentThreadId);
-      if (thread)
+      if (thread) {
+        const known = this.#helpers.get(thread);
         this.#helpers.set(thread, {
-          ...this.#helpers.get(thread),
+          run: known ? known.run : run,
+          ...(known?.name ? { name: known.name } : {}),
           ...(str(item.agentPath) ? { name: str(item.agentPath) } : {})
         });
+        learnt.push(thread);
+      }
     } else if (
       item.type === "collabAgentToolCall" &&
       Array.isArray(item.receiverThreadIds)
     ) {
       for (const thread of item.receiverThreadIds)
-        if (typeof thread === "string" && !this.#helpers.has(thread))
-          this.#helpers.set(thread, {});
+        if (typeof thread === "string" && !this.#helpers.has(thread)) {
+          this.#helpers.set(thread, { run });
+          learnt.push(thread);
+        }
     }
+    // Its turn may have started before the root named it.
+    return learnt.flatMap((thread) => this.#stopIfLate(thread));
+  }
+
+  /**
+   * An agent's turn running outside the run that started it: one that started
+   * after that run was stopped or ended, or between runs. Nothing would record
+   * its work, so it is stopped as the run's own were.
+   */
+  #stopIfLate(thread: string): DriverSignal[] {
+    const helper = this.#helpers.get(thread);
+    const running = this.#running.get(thread);
+    if (!helper || !running || running.stopping) return [];
+    const run = this.#keys.run;
+    if (!this.#over && run !== undefined && helper.run === run) return [];
+    running.stopping = true;
+    this.#interruptTurn(thread, running.turn);
+    return [
+      {
+        kind: "log",
+        level: "info",
+        message: `stopped ${helper.name ?? `agent ${thread}`}, which started working outside its run`
+      }
+    ];
   }
 
   /**

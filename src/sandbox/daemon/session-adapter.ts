@@ -142,11 +142,11 @@ export interface SessionDriver {
     prelude: RunPrelude;
     resume?: string;
   }): Omit<SessionCommand, "home">;
-  /** Speak to one process, from its start to its exit. */
-  connect(
-    process: { write(line: string): void },
-    start: ConnectionStart
-  ): DriverConnection;
+  /**
+   * Speak to one process, from its start to its exit. A connection that
+   * cannot go on kills it, and the next run starts another.
+   */
+  connect(process: SessionProcess, start: ConnectionStart): DriverConnection;
 }
 
 /** What a process was started for. */
@@ -312,6 +312,11 @@ class LiveSession implements AdapterSession {
   #run: Run | undefined;
   /** The state the sandbox holds: persisted after the files it names. */
   #kept: { conversation?: string; definition?: string };
+  /**
+   * The memory the identity holds as the home last saw it: the last render's,
+   * with this session's own writes since. Unset while no memory is kept.
+   */
+  #memory: Map<string, { content: string; writtenAt: number }> | undefined;
   #closed = false;
   #syncing: Promise<void> = Promise.resolve();
 
@@ -353,14 +358,20 @@ class LiveSession implements AdapterSession {
     );
     try {
       // A compaction needs no new Definition, only a process to compact.
-      const prelude =
-        compaction && this.#process
-          ? this.#process.prelude
-          : await this.#pull();
-      if (!compaction || !this.#process) await this.#render(prelude);
+      const reuse = compaction && this.#process;
+      // What the CLI wrote to memory since the last run ended goes back
+      // before the identity's is rendered over it.
+      if (!reuse) await this.#commitMemory();
+      const prelude = reuse ? this.#process!.prelude : await this.#pull();
+      if (!reuse) await this.#render(prelude);
       if (this.#closed)
         run.end({ status: "unanswered", reason: "the session closed" });
-      if (run.open && this.#process?.version !== prelude.version)
+      // One that never named its conversation could not bring it onto its
+      // Definition, and the next process tries again.
+      if (
+        run.open &&
+        (this.#process?.version !== prelude.version || !this.#process?.named)
+      )
         await this.#spawn(prelude);
       if (turn.signal.aborted) abort();
       if (run.open && !run.aborting) {
@@ -371,11 +382,7 @@ class LiveSession implements AdapterSession {
       const process = this.#process;
       if (process) this.#apply(process.connection.ended(), process, run);
       // Whatever the run ended as: what it wrote is kept.
-      if (!compaction && prelude.memory !== null) {
-        await this.#commitMemory(prelude).catch((err: unknown) =>
-          this.#context.log("warn", `memory not committed: ${String(err)}`)
-        );
-      }
+      if (!compaction) await this.#commitMemory();
       return outcome;
     } finally {
       clearInterval(sync);
@@ -470,6 +477,14 @@ class LiveSession implements AdapterSession {
       if (inside(dir, file.path) && this.#memoryFile(file.path))
         wanted.set(file.path, file.content);
     }
+    this.#memory =
+      prelude.memory === null
+        ? undefined
+        : new Map(
+            prelude.memory
+              .filter((file) => wanted.has(file.path))
+              .map((file) => [file.path, file])
+          );
     for (const file of await fs.files(dir)) {
       const path = file.slice(dir.length + 1);
       if (!this.#memoryFile(path)) continue;
@@ -486,15 +501,19 @@ class LiveSession implements AdapterSession {
     return this.#options.driver.memoryFiles?.(path) ?? true;
   }
 
-  /** Memory the run changed, back to the identity, each write on the version it saw. */
-  async #commitMemory(prelude: RunPrelude): Promise<void> {
+  /** Memory changed since the home last saw the identity's, back to it. */
+  async #commitMemory(): Promise<void> {
+    await this.#commitMemoryNow().catch((err: unknown) =>
+      this.#context.log("warn", `memory not committed: ${String(err)}`)
+    );
+  }
+
+  /** Each write on the version it was made from. */
+  async #commitMemoryNow(): Promise<void> {
+    const held = this.#memory;
+    if (!held) return;
     const fs = this.#options.fs;
     const dir = this.#options.driver.memoryDir(this.#home);
-    const held = new Map(
-      (prelude.memory ?? [])
-        .filter((f) => this.#memoryFile(f.path))
-        .map((f) => [f.path, f])
-    );
     const now = Date.now();
     const writes: MemoryWrite[] = [];
     const seen = new Set<string>();
@@ -529,12 +548,23 @@ class LiveSession implements AdapterSession {
     });
     if (!response.ok)
       throw new Error(`${response.status} ${await response.text()}`);
+    const sent = new Map(writes.map((write) => [write.path, write]));
     for (const result of (await response.json()) as MemoryWriteResult[]) {
-      if (!result.applied)
+      const write = sent.get(result.path);
+      if (result.applied && write) {
+        // The next commit is made from this version.
+        if (write.content === null) held.delete(result.path);
+        else
+          held.set(result.path, {
+            content: write.content,
+            writtenAt: result.writtenAt ?? write.writtenAt
+          });
+      } else if (!result.applied) {
         this.#context.log(
           "info",
           `memory ${result.path} not written: ${result.reason ?? "refused"}`
         );
+      }
     }
   }
 

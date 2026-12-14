@@ -100,7 +100,7 @@ describe("the lines it writes", () => {
   const written = () => {
     const lines: unknown[] = [];
     const connection = claudeCodeDriver().connect(
-      { write: (line) => lines.push(JSON.parse(line)) },
+      { write: (line) => lines.push(JSON.parse(line)), kill: () => {} },
       { prelude: prelude(), definitionChanged: false }
     );
     return { lines, connection };
@@ -303,7 +303,7 @@ describe("the home it renders", () => {
 describe("the reader", () => {
   const read = (lines: unknown[], prefix = "op-1") => {
     const connection = claudeCodeDriver().connect(
-      { write: () => {} },
+      { write: () => {}, kill: () => {} },
       { prelude: prelude(), definitionChanged: false }
     );
     return lines.flatMap((value) => connection.read(line(value), prefix));

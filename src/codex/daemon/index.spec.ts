@@ -32,8 +32,12 @@ const prelude = (over: Partial<RunPrelude> = {}): RunPrelude => ({
 /** A connection, what it wrote, and the app-server's side of the wire. */
 function connect(start: Partial<ConnectionStart> = {}) {
   const sent: Record<string, unknown>[] = [];
+  let killed = 0;
   const connection = codexDriver().connect(
-    { write: (line) => sent.push(JSON.parse(line) as Record<string, unknown>) },
+    {
+      write: (line) => sent.push(JSON.parse(line) as Record<string, unknown>),
+      kill: () => (killed += 1)
+    },
     { prelude: prelude(), definitionChanged: false, ...start }
   );
   /** `null` reads between runs. */
@@ -44,6 +48,8 @@ function connect(start: Partial<ConnectionStart> = {}) {
   return {
     connection,
     sent,
+    /** How many times the connection ended its process. */
+    killed: () => killed,
     read,
     methods: () => sent.map((message) => message.method ?? "response"),
     last,
@@ -331,6 +337,30 @@ describe("the handshake", () => {
     ]);
   });
 
+  it.each([
+    ["the handshake", "initialize"],
+    ["a conversation", "thread/start"]
+  ])(
+    "ends the process when Codex refuses %s, answering what waited",
+    (_, refused) => {
+      const wire = connect();
+      wire.connection.input("hello", "u-1");
+      if (refused === "thread/start") wire.reply("initialize", {});
+      expect(wire.refuse(refused, "not today")).toEqual([
+        expect.objectContaining({ kind: "log", level: "error" }),
+        { kind: "line", id: "u-1", state: "completed" },
+        {
+          kind: "answer",
+          text: "",
+          error: expect.stringContaining("not today"),
+          lines: ["u-1"]
+        }
+      ]);
+      expect(wire.killed()).toBe(1);
+      expect(wire.methods()).not.toContain("turn/start");
+    }
+  );
+
   it("names a resumed conversation at once when its Definition is the same", () => {
     const wire = connect({ resume: "th-1" });
     wire.reply("initialize", {});
@@ -362,6 +392,33 @@ describe("the handshake", () => {
     expect(wire.last("turn/start").params).toMatchObject({
       clientUserMessageId: "u-1"
     });
+  });
+
+  it("goes on with the Definition it had when the compaction for a new one fails, and never names the conversation", () => {
+    const wire = connect({ resume: "th-1", definitionChanged: true });
+    wire.connection.input("hello", "u-1");
+    wire.reply("initialize", {});
+    wire.reply("thread/resume", { thread: { id: "th-1" } });
+    wire.reply("thread/compact/start", {});
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-c") });
+    expect(
+      wire.say("turn/completed", {
+        threadId: "th-1",
+        turn: turn("t-c", "failed")
+      })
+    ).toEqual([
+      expect.objectContaining({ kind: "log", level: "warn" }),
+      {
+        kind: "note",
+        note: expect.objectContaining({
+          text: expect.stringMatching(/keeps the one it had$/)
+        })
+      }
+    ]);
+    expect(wire.last("turn/start").params).toMatchObject({
+      clientUserMessageId: "u-1"
+    });
+    expect(wire.killed()).toBe(0);
   });
 
   it("lets a compaction asked for meanwhile bring in the new Definition, rather than compacting twice", () => {
@@ -580,6 +637,29 @@ describe("an interrupt", () => {
     });
   });
 
+  it("stops the turn an input on its way starts, once the one it stopped has ended", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("go", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-1") });
+    wire.connection.input("and this", "u-2");
+    wire.connection.interrupt();
+    wire.say("turn/completed", {
+      threadId: "th-1",
+      turn: turn("t-1", "interrupted")
+    });
+    wire.reply("turn/start", { turn: turn("t-2") });
+    expect(
+      wire.sent
+        .filter((m) => m.method === "turn/interrupt")
+        .map((m) => m.params)
+    ).toEqual([
+      { threadId: "th-1", turnId: "t-1" },
+      { threadId: "th-1", turnId: "t-2" }
+    ]);
+  });
+
   it("stops a turn whose id it learns afterwards", () => {
     const wire = connect();
     started(wire);
@@ -732,6 +812,89 @@ describe("agents the root starts", () => {
     expect(interrupts(wire)).toEqual([{ threadId: "th-a", turnId: "t-a" }]);
     // Once is enough.
     expect(wire.connection.ended()).toEqual([]);
+  });
+
+  it("stops an agent whose turn starts after its run ended, or that is named only then, and not the next run's", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("delegate", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-1") });
+    wire.say("item/completed", {
+      threadId: "th-1",
+      turnId: "t-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "s",
+        tool: "spawnAgent",
+        receiverThreadIds: ["th-a"]
+      }
+    });
+    // Running before the root names it.
+    wire.say("turn/started", { threadId: "th-b", turn: turn("t-b") });
+    wire.say("turn/completed", {
+      threadId: "th-1",
+      turn: turn("t-1", "completed")
+    });
+    wire.connection.ended();
+    expect(interrupts(wire)).toEqual([]);
+    wire.say("turn/started", { threadId: "th-a", turn: turn("t-a") }, null);
+    wire.say("item/completed", {
+      threadId: "th-1",
+      item: {
+        type: "subAgentActivity",
+        id: "a-b",
+        agentPath: "late",
+        agentThreadId: "th-b",
+        kind: "started"
+      }
+    });
+    expect(interrupts(wire)).toEqual([
+      { threadId: "th-a", turnId: "t-a" },
+      { threadId: "th-b", turnId: "t-b" }
+    ]);
+    wire.connection.input("again", "u-2");
+    wire.reply("turn/start", { turn: turn("t-2") }, "op-2");
+    wire.say(
+      "item/completed",
+      {
+        threadId: "th-1",
+        turnId: "t-2",
+        item: {
+          type: "subAgentActivity",
+          id: "a-c",
+          agentThreadId: "th-c",
+          kind: "started"
+        }
+      },
+      "op-2"
+    );
+    wire.say("turn/started", { threadId: "th-c", turn: turn("t-c") }, "op-2");
+    expect(interrupts(wire)).toHaveLength(2);
+  });
+
+  it("stops an agent whose turn starts after its run was stopped", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("delegate", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-1") });
+    wire.say("item/completed", {
+      threadId: "th-1",
+      turnId: "t-1",
+      item: {
+        type: "subAgentActivity",
+        id: "a-1",
+        agentThreadId: "th-a",
+        kind: "started"
+      }
+    });
+    wire.connection.interrupt();
+    wire.say("turn/started", { threadId: "th-a", turn: turn("t-a") });
+    expect(interrupts(wire)).toEqual([
+      { threadId: "th-1", turnId: "t-1" },
+      { threadId: "th-a", turnId: "t-a" }
+    ]);
   });
 
   it("tracks an agent named by a spawn call's receivers, and one an agent starts", () => {

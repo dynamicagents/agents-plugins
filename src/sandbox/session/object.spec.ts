@@ -945,6 +945,87 @@ describe("only Codex", () => {
     ).toMatchObject({ definition: "v2" });
   });
 
+  it("goes on with the Definition it had when the compaction to apply a new one fails, and tries again at the next run", async () => {
+    const session = await freshSession("refresh-fails", "codex");
+    await session.submit("first", "op-1");
+    await ended(session);
+    const home = (await cli(session)).spawns[0]!.home;
+    await session.stub.diskWrite(`${home}/.codex/.fail-compaction`, "");
+    await session.identity.configure({
+      version: "v2",
+      definition: { ...TEST_DEFINITION, soul: "be thorough" }
+    });
+    await session.submit("second", "op-2");
+    const failed = await ended(session, 2);
+    expect(said(failed).at(-1)).toMatchObject({
+      outcome: { status: "done", text: "answer: second" }
+    });
+    expect(notes(failed)).toContain(
+      "Could not compact the conversation to apply the agent's new Definition, so this run keeps the one it had"
+    );
+    await session.submit("third", "op-3");
+    expect(notes(await ended(session, 3))).toContain(
+      "Compacted the conversation to apply the agent's new Definition"
+    );
+
+    const record = await cli(session);
+    expect(record.turns.map((turn) => turn.soul)).toEqual([
+      "be brief",
+      "be brief",
+      "be thorough"
+    ]);
+    expect(record.spawns).toHaveLength(3);
+    expect(
+      (await kept(session)).filter((e) => e.kind === "state").at(-1)?.values
+    ).toMatchObject({ definition: "v2" });
+  });
+
+  it("commits what Codex wrote to memory between runs before the identity's is rendered over it", async () => {
+    const session = await freshSession("between-runs", "codex");
+    await session.identity.configure({
+      memory: [
+        { path: "MEMORY.md", content: "old", writtenAt: 100, writtenBy: "x" }
+      ]
+    });
+    await session.submit("first", "op-1");
+    await ended(session);
+    const home = (await cli(session)).spawns[0]!.home;
+    const memory = `${home}/.codex/memories_v2`;
+    // Consolidation finishing after the run ended.
+    await session.stub.diskWrite(`${memory}/MEMORY.md`, "consolidated");
+    await session.stub.diskWrite(`${memory}/rollout_summaries/r1.md`, "r1");
+    const note = CODEX.memory("n1.md");
+    await session.submit(`remember ${note} hello`, "op-2");
+    await ended(session, 2);
+    // Written in the run and changed again after it: the next commit is made
+    // from the run's own write.
+    await session.stub.diskWrite(`${memory}/${note}`, "hello, consolidated");
+    await session.submit("third", "op-3");
+    await ended(session, 3);
+
+    expect(await session.stub.diskFile(`${memory}/MEMORY.md`)).toBe(
+      "consolidated"
+    );
+    expect(
+      await session.stub.diskFile(`${memory}/rollout_summaries/r1.md`)
+    ).toBe("r1");
+    expect(await session.stub.diskFile(`${memory}/${note}`)).toBe(
+      "hello, consolidated"
+    );
+    const commits = (await session.identity.logged("commits")) as {
+      writes: { path: string; content: string | null }[];
+    }[];
+    expect(
+      commits.map((commit) =>
+        commit.writes.map((w) => `${w.path}: ${w.content}`).sort()
+      )
+    ).toEqual([
+      ["MEMORY.md: consolidated", "rollout_summaries/r1.md: r1"],
+      [`${note}: hello`],
+      [`${note}: hello, consolidated`]
+    ]);
+  });
+
   it("keeps Codex's memory baseline through renders and containers, so only a changed folder consolidates", async () => {
     const session = await freshSession("baseline", "codex");
     await session.identity.configure({

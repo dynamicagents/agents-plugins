@@ -23,7 +23,8 @@ import type { CliRecord, Holds, MemoryFs, TurnSeen } from "./fake-cli.js";
  *   "no rollout found"; a resumed thread keeps its soul until a compaction in
  *   the process that resumed it, which takes the soul the resume carried;
  * - `thread/compact/start` is a turn of its own, holding a `contextCompaction`
- *   item, with `compact_prompt` as its prompt;
+ *   item, with `compact_prompt` as its prompt. It fails, applying nothing,
+ *   when `$CODEX_HOME/.fail-compaction` exists, which it removes;
  * - a helper agent runs in a thread of its own, its turn outliving the root's
  *   and untouched by the root's interrupt;
  * - with memory on, a folder unlike its git baseline is consolidated when the
@@ -465,6 +466,20 @@ class FakeCodex implements SessionProcess {
     });
     const item = { type: "contextCompaction", id: `compaction-${turn}` };
     this.#item("started", turn, item);
+    const fail = `${this.#codex}/.fail-compaction`;
+    if (this.#fs.text(fail) !== null) {
+      await this.#fs.rm(fail);
+      this.#compacting = false;
+      this.#say("turn/completed", {
+        threadId: this.#root,
+        turn: {
+          id: turn,
+          status: "failed",
+          error: { message: "the model refused to compact" }
+        }
+      });
+      return;
+    }
     const prompt = this.#config.compact_prompt;
     this.#record.compactions.push({
       instructions: typeof prompt === "string" ? prompt : null

@@ -175,7 +175,9 @@ process writes into signals: a line started or finished, text, a card, the answe
 id. It may keep state, so a protocol with a handshake or ids of its own (`/codex`'s JSON-RPC) fits as
 well as one of plain lines (`/claude-code`'s stream-json). The session adapter
 ([`daemon/session-adapter.ts`](./daemon/session-adapter.ts)) runs it: one process per session, kept
-between runs, with the state directories the driver names mirrored to the object.
+between runs, with the state directories the driver names mirrored to the object. A connection that
+cannot go on kills its process, and a process that never named its conversation is replaced at the
+next run, so neither holds the session.
 
 The image provides:
 
