@@ -91,9 +91,11 @@ a sandbox for a sub-agent reads it from there. `sandboxExec` is the shell other 
 
 `HarnessSessionObject` is a sandbox that is one context's core `HarnessSession`: a deployment
 subclasses it, or a CLI's own subclass of it such as `/claude-code`'s `ClaudeCodeSession`, and its
-step agent's `harness()` returns `sandboxHarness({ namespace, identity })`, which reaches each
+step agent's `harness()` returns `sandboxHarness({ kind, namespace, identity })`, which reaches each
 context's sandbox by `sessionSandboxName(identity, contextId)`, `identity` being the step agent's
-binding and name. Its RPCs are the session's: `submit`,
+binding and name. `kind` names the CLI, such as `/claude-code`'s `claude-code`, and core keeps an
+identity on the first kind that serves it ("An agent stays on its harness", in core's README).
+Its RPCs are the session's: `submit`,
 `abort`, `ask`, `events` and `compact`; and what its container reaches through `sessionEgress`:
 `runPrelude`, `commitMemory`, `toolScope` and `readSessionFile`.
 
@@ -168,10 +170,17 @@ import { claudeCodeDriver } from "@dynamicagents/agents-plugins/claude-code/daem
 await serveSandboxDaemon({ driver: claudeCodeDriver() });
 ```
 
-The driver is what is particular to one CLI: its command line, the lines it reads and writes, and how
-it renders a Definition into a home. The session adapter
+The driver is what is particular to one CLI: its command line, how it renders a Definition into a
+home, which of its memory files the identity keeps, and the connection it holds with each process. A
+connection turns a run's inputs, compactions and interrupts into what the process reads, and what the
+process writes into signals: a line started or finished, text, a card, a question asked through a
+tool of the CLI's own, which the object records as the run's ask, the answer, the conversation's
+id. It may keep state, so a protocol with a handshake or ids of its own (`/codex`'s JSON-RPC) fits as
+well as one of plain lines (`/claude-code`'s stream-json). The session adapter
 ([`daemon/session-adapter.ts`](./daemon/session-adapter.ts)) runs it: one process per session, kept
-between runs, with the state directories the driver names mirrored to the object.
+between runs, with the state directories the driver names mirrored to the object. A connection that
+cannot go on kills its process, and a process that never named its conversation is replaced at the
+next run, so neither holds the session.
 
 The image provides:
 

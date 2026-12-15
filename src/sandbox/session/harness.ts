@@ -28,6 +28,11 @@ export interface SessionStub {
 }
 
 export interface SandboxHarnessOptions {
+  /**
+   * The CLI whose loop the sandboxes run, as core's `Harness.kind`: an
+   * identity keeps the first it is served by and refuses any other.
+   */
+  kind: string;
   /** The binding of the deployment's `HarnessSessionObject` subclass. */
   namespace: DurableObjectNamespace;
   /**
@@ -44,6 +49,7 @@ export interface SandboxHarnessOptions {
  */
 export function sandboxHarness(options: SandboxHarnessOptions): Harness {
   return {
+    kind: options.kind,
     async session(contextId: string): Promise<HarnessSession> {
       const name = await sessionSandboxName(options.identity, contextId);
       const stub = options.namespace.getByName(name) as unknown as SessionStub;

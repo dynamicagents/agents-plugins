@@ -9,6 +9,7 @@ import {
   type JsonValue
 } from "agents/harness/container/daemon";
 import type {
+  HarnessAsk,
   MemoryWrite,
   MemoryWriteResult
 } from "@dynamicagents/agents-core";
@@ -32,8 +33,8 @@ import {
  * the specs serve it from a Worker the way an image serves it from Node. What
  * is particular to one CLI is its {@link SessionDriver}.
  *
- * **A run is the lines it wrote.** Each input goes to the CLI's stdin as a line
- * of its own, under an id the driver echoes back as that line's state. A run
+ * **A run is the lines it wrote.** Each input goes to the CLI as a line of its
+ * own, under an id the driver reports back as that line's state. A run
  * ends once every line it wrote is done or cancelled and the CLI has answered
  * at least once: a line written while a turn ends runs as a turn of its own,
  * so the answer before it is not the run's last. That earlier answer reaches
@@ -78,6 +79,7 @@ export interface SessionProcess {
   kill(force?: boolean): void;
 }
 
+/** Starts a process. Neither callback is called before it returns. */
 export type SessionSpawn = (
   command: SessionCommand,
   on: {
@@ -114,6 +116,12 @@ export type DriverSignal =
   | { kind: "text"; text: string; key: string }
   /** An entry of the run's transcript. */
   | { kind: "note"; note: NoteData }
+  /**
+   * The model asked the person, through a tool of the CLI's own that returns
+   * at once: the run's ask, as `ask_user` records one. `id` is unique in the
+   * session.
+   */
+  | { kind: "ask"; id: string; ask: HarnessAsk }
   | { kind: "log"; level: "info" | "warn" | "error"; message: string };
 
 /** One CLI, as {@link sessionAdapter} drives it. */
@@ -127,6 +135,12 @@ export interface SessionDriver {
   readonly stateDirs: readonly string[];
   /** Where the CLI keeps memory files, under the home. */
   memoryDir(home: string): string;
+  /**
+   * Whether a file of the memory directory, by its path below it, is memory
+   * the identity keeps. Unset, every file is. One it refuses is the CLI's own
+   * machinery: never written, removed or committed by the adapter.
+   */
+  memoryFiles?(path: string): boolean;
   /** Write what the prelude says into the home: everything but memory, which the adapter writes. */
   render(prelude: RunPrelude, home: string, fs: SessionFs): Promise<void>;
   /** The process for this home, resuming `resume` when given. */
@@ -135,12 +149,48 @@ export interface SessionDriver {
     prelude: RunPrelude;
     resume?: string;
   }): Omit<SessionCommand, "home">;
-  /** The stdin line for `text`, under the id its state is reported by. */
-  input(text: string, id: string): string;
-  /** The stdin line that stops the turn and cancels every line still queued. */
-  interrupt(requestId: string): string;
-  /** A reader for one run's stdout, keying its notes under `prefix`. */
-  reader(prefix: string): (line: string) => DriverSignal[];
+  /**
+   * Speak to one process, from its start to its exit. A connection that
+   * cannot go on kills it, and the next run starts another.
+   */
+  connect(process: SessionProcess, start: ConnectionStart): DriverConnection;
+}
+
+/** What a process was started for. */
+export interface ConnectionStart {
+  prelude: RunPrelude;
+  /** The conversation it resumes. */
+  resume?: string;
+  /**
+   * The conversation it resumes was started or last refreshed on another
+   * Definition version. A CLI that reads the soul only when a conversation
+   * starts or compacts brings the new one in here, and names the conversation
+   * once it has.
+   */
+  definitionChanged: boolean;
+}
+
+/** One process, as the adapter drives it. */
+export interface DriverConnection {
+  /** Send `text` as one input, its state reported under `id`. */
+  input(text: string, id: string): void;
+  /** Compact the conversation, as an input reported under `id` that is answered by nothing. */
+  compact(id: string): void;
+  /**
+   * Stop the turn and every input of it still to run. What it returns is said
+   * at once: an input it never sent, cancelled.
+   */
+  interrupt(): DriverSignal[];
+  /**
+   * The run ended. Work it started that would carry on without it is stopped
+   * here; what this returns is said in the run before its end is reported.
+   */
+  ended(): DriverSignal[];
+  /**
+   * What one stdout line says. `run` keys its transcript, and is unset between
+   * runs, when only `conversation` and `log` signals are taken.
+   */
+  read(line: string, run: string | undefined): DriverSignal[];
 }
 
 export interface SessionAdapterOptions {
@@ -162,9 +212,15 @@ export interface SessionAdapterOptions {
   syncIntervalMs?: number;
 }
 
-/** What the adapter keeps of a session between containers, beside its files. */
-/** `conversation: null` once the CLI refused to resume the one held. */
-type StateEntry = { kind: "state"; values: { conversation?: string | null } };
+/**
+ * What the adapter keeps of a session between containers, beside its files:
+ * `conversation: null` once the CLI refused to resume the one held, and the
+ * Definition version that conversation's soul was applied on.
+ */
+type StateEntry = {
+  kind: "state";
+  values: { conversation?: string | null; definition?: string | null };
+};
 
 const ABORT_GRACE_MS = 10_000;
 const SYNC_INTERVAL_MS = 5_000;
@@ -195,7 +251,6 @@ class Run {
   /** Steered before the lead line was written, so written straight after it. */
   readonly held: string[] = [];
   readonly compaction: boolean;
-  readonly read: (line: string) => DriverSignal[];
   /** The latest answer, which is the run's last unless another turn follows. */
   answer: { text: string; error?: string } | undefined;
   answered = 0;
@@ -206,11 +261,9 @@ class Run {
 
   constructor(
     readonly operationId: string,
-    compaction: boolean,
-    read: (line: string) => DriverSignal[]
+    compaction: boolean
   ) {
     this.compaction = compaction;
-    this.read = read;
     this.ended = new Promise((resolve) => (this.#end = resolve));
   }
 
@@ -244,6 +297,7 @@ class Run {
 
 interface LiveProcess {
   handle: SessionProcess;
+  connection: DriverConnection;
   version: string;
   prelude: RunPrelude;
   exited: Promise<void>;
@@ -253,16 +307,35 @@ interface LiveProcess {
   named: boolean;
 }
 
+/** A memory file's content, and the version of it the identity holds. */
+interface HeldFile {
+  content: string;
+  writtenAt: number;
+}
+
 class LiveSession implements AdapterSession {
   readonly #options: SessionAdapterOptions;
   readonly #context: AdapterContext;
   readonly #home: string;
   readonly #mirror: FileMirror;
   #conversation: string | undefined;
+  /** The Definition version {@link #conversation}'s soul was applied on. */
+  #definition: string | undefined;
   #process: LiveProcess | undefined;
   #run: Run | undefined;
-  /** The conversation the sandbox holds: persisted after the files it names. */
-  #kept: string | undefined;
+  /** The state the sandbox holds: persisted after the files it names. */
+  #kept: { conversation?: string; definition?: string };
+  /**
+   * The memory the identity holds as the home last saw it: the last render's,
+   * with this session's own writes since. Unset while no memory is kept.
+   */
+  #memory: Map<string, HeldFile> | undefined;
+  /**
+   * Each memory file as the last commit read it, by path. One that differs
+   * from it now was written after that commit, and a render leaves it alone.
+   * Unset when that commit read nothing.
+   */
+  #read: Map<string, string> | undefined;
   #closed = false;
   #syncing: Promise<void> = Promise.resolve();
 
@@ -279,11 +352,13 @@ class LiveSession implements AdapterSession {
     for (const entry of context.restore) {
       const state = entry as StateEntry;
       if (state?.kind !== "state") continue;
-      const conversation = state.values?.conversation;
+      const { conversation, definition } = state.values ?? {};
       if (typeof conversation === "string") this.#conversation = conversation;
       else if (conversation === null) this.#conversation = undefined;
+      if (typeof definition === "string") this.#definition = definition;
+      else if (definition === null) this.#definition = undefined;
     }
-    this.#kept = this.#conversation;
+    this.#kept = this.#state();
   }
 
   async run(turn: AdapterTurn): Promise<ContainerOutcome> {
@@ -292,11 +367,7 @@ class LiveSession implements AdapterSession {
     const compaction = turn.operationId.startsWith(COMPACT_OPERATION_PREFIX);
     // Open before the prelude is read, so an input steered meanwhile is held
     // for this run rather than queued behind it.
-    const run = new Run(
-      turn.operationId,
-      compaction,
-      this.#options.driver.reader(turn.operationId)
-    );
+    const run = new Run(turn.operationId, compaction);
     this.#run = run;
     const abort = () => this.#interrupt(run);
     turn.signal.addEventListener("abort", abort, { once: true });
@@ -306,14 +377,20 @@ class LiveSession implements AdapterSession {
     );
     try {
       // A compaction needs no new Definition, only a process to compact.
-      const prelude =
-        compaction && this.#process
-          ? this.#process.prelude
-          : await this.#pull();
-      if (!compaction || !this.#process) await this.#render(prelude);
+      const reuse = compaction && this.#process;
+      // What the CLI wrote to memory since the last run ended goes back
+      // before the identity's is rendered over it, which waits until it has.
+      const committed = reuse ? true : await this.#commitMemory();
+      const prelude = reuse ? this.#process!.prelude : await this.#pull();
+      if (!reuse) await this.#render(prelude, committed);
       if (this.#closed)
         run.end({ status: "unanswered", reason: "the session closed" });
-      if (run.open && this.#process?.version !== prelude.version)
+      // One that never named its conversation could not bring it onto its
+      // Definition, and the next process tries again.
+      if (
+        run.open &&
+        (this.#process?.version !== prelude.version || !this.#process?.named)
+      )
         await this.#spawn(prelude);
       if (turn.signal.aborted) abort();
       if (run.open && !run.aborting) {
@@ -321,12 +398,10 @@ class LiveSession implements AdapterSession {
         for (const steered of run.held.splice(0)) this.#write(run, steered);
       }
       const outcome = await run.ended;
+      const process = this.#process;
+      if (process) this.#apply(process.connection.ended(), process, run);
       // Whatever the run ended as: what it wrote is kept.
-      if (!compaction && prelude.memory !== null) {
-        await this.#commitMemory(prelude).catch((err: unknown) =>
-          this.#context.log("warn", `memory not committed: ${String(err)}`)
-        );
-      }
+      if (!compaction) await this.#commitMemory();
       return outcome;
     } finally {
       clearInterval(sync);
@@ -363,7 +438,9 @@ class LiveSession implements AdapterSession {
   #write(run: Run, text: string): void {
     const id = crypto.randomUUID();
     run.wrote(id);
-    this.#process!.handle.write(this.#options.driver.input(text, id));
+    const connection = this.#process!.connection;
+    if (run.compaction) connection.compact(id);
+    else connection.input(text, id);
   }
 
   /**
@@ -379,9 +456,7 @@ class LiveSession implements AdapterSession {
       run.end({ status: "unanswered", reason: "aborted" });
       return;
     }
-    process.handle.write(
-      this.#options.driver.interrupt(`interrupt:${crypto.randomUUID()}`)
-    );
+    this.#apply(process.connection.interrupt(), process, run);
     setTimeout(() => {
       if (!run.open) return;
       this.#context.log("warn", "an interrupted run did not wind down; killed");
@@ -405,29 +480,98 @@ class LiveSession implements AdapterSession {
     return fetcher(`http://${SESSION_HOST}${path}`, init);
   }
 
-  async #render(prelude: RunPrelude): Promise<void> {
+  /**
+   * The Definition and the identity's memory, into the home. Memory is
+   * reconciled rather than rewritten: a file already as the identity holds it
+   * is left alone, so a CLI that watches its memory directory for changes sees
+   * only real ones, and what {@link SessionDriver.memoryFiles} refuses is never
+   * touched.
+   *
+   * Without `memory`, the memory the CLI wrote is not committed yet, so it is
+   * left as it is, and so is the version the next commit is made from. A file
+   * the CLI wrote, created or deleted after the commit before the render read
+   * it is left too, for the run's end to commit from the version it was
+   * written over: Codex's consolidation writes in the background, so it may
+   * land while the prelude is fetched.
+   */
+  async #render(prelude: RunPrelude, memory: boolean): Promise<void> {
     const fs = this.#options.fs;
     await this.#options.driver.render(prelude, this.#home, fs);
+    if (!memory) {
+      this.#context.log(
+        "warn",
+        "the identity's memory is not rendered this run, over what the CLI wrote and could not commit"
+      );
+      return;
+    }
     const dir = this.#options.driver.memoryDir(this.#home);
-    await fs.rm(dir);
+    const wanted = new Map<string, string>();
     for (const file of prelude.memory ?? []) {
-      const path = inside(dir, file.path);
-      if (path) await fs.write(path, file.content);
+      if (inside(dir, file.path) && this.#memoryFile(file.path))
+        wanted.set(file.path, file.content);
+    }
+    const next: Map<string, HeldFile> | undefined =
+      prelude.memory === null
+        ? undefined
+        : new Map(
+            prelude.memory
+              .filter((file) => wanted.has(file.path))
+              .map((file) => [file.path, file])
+          );
+    const read = this.#read;
+    const present = new Set<string>();
+    const since = new Set<string>();
+    for (const file of await fs.files(dir)) {
+      const path = file.slice(dir.length + 1);
+      if (!this.#memoryFile(path)) continue;
+      present.add(path);
+      const content = new TextDecoder().decode(await fs.read(file));
+      if (read && read.get(path) !== content) since.add(path);
+      else if (!wanted.has(path)) await fs.rm(file);
+      else if (wanted.get(path) === content) wanted.delete(path);
+    }
+    for (const path of read?.keys() ?? [])
+      if (!present.has(path)) since.add(path);
+    for (const [path, content] of wanted)
+      if (!since.has(path)) await fs.write(inside(dir, path)!, content);
+    for (const path of since) {
+      const was = this.#memory?.get(path);
+      if (was) next?.set(path, was);
+      else next?.delete(path);
+    }
+    this.#memory = next;
+  }
+
+  #memoryFile(path: string): boolean {
+    return this.#options.driver.memoryFiles?.(path) ?? true;
+  }
+
+  /** Memory changed since the home last saw the identity's, back to it: `false` if it could not be. */
+  async #commitMemory(): Promise<boolean> {
+    try {
+      await this.#commitMemoryNow();
+      return true;
+    } catch (err) {
+      this.#context.log("warn", `memory not committed: ${String(err)}`);
+      return false;
     }
   }
 
-  /** Memory the run changed, back to the identity, each write on the version it saw. */
-  async #commitMemory(prelude: RunPrelude): Promise<void> {
+  /** Each write on the version it was made from. */
+  async #commitMemoryNow(): Promise<void> {
+    const held = this.#memory;
+    this.#read = undefined;
+    if (!held) return;
     const fs = this.#options.fs;
     const dir = this.#options.driver.memoryDir(this.#home);
-    const held = new Map((prelude.memory ?? []).map((f) => [f.path, f]));
     const now = Date.now();
     const writes: MemoryWrite[] = [];
-    const seen = new Set<string>();
+    const read = new Map<string, string>();
     for (const file of await fs.files(dir)) {
       const path = file.slice(dir.length + 1);
-      seen.add(path);
+      if (!this.#memoryFile(path)) continue;
       const content = new TextDecoder().decode(await fs.read(file));
+      read.set(path, content);
       const was = held.get(path);
       if (was?.content === content) continue;
       writes.push({
@@ -437,8 +581,9 @@ class LiveSession implements AdapterSession {
         basedOn: was?.writtenAt ?? null
       });
     }
+    this.#read = read;
     for (const [path, was] of held) {
-      if (!seen.has(path))
+      if (!read.has(path))
         writes.push({
           path,
           content: null,
@@ -454,12 +599,23 @@ class LiveSession implements AdapterSession {
     });
     if (!response.ok)
       throw new Error(`${response.status} ${await response.text()}`);
+    const sent = new Map(writes.map((write) => [write.path, write]));
     for (const result of (await response.json()) as MemoryWriteResult[]) {
-      if (!result.applied)
+      const write = sent.get(result.path);
+      if (result.applied && write) {
+        // The next commit is made from this version.
+        if (write.content === null) held.delete(result.path);
+        else
+          held.set(result.path, {
+            content: write.content,
+            writtenAt: result.writtenAt ?? write.writtenAt
+          });
+      } else if (!result.applied) {
         this.#context.log(
           "info",
           `memory ${result.path} not written: ${result.reason ?? "refused"}`
         );
+      }
     }
   }
 
@@ -474,6 +630,8 @@ class LiveSession implements AdapterSession {
     }
     const driver = this.#options.driver;
     const resume = this.#conversation;
+    const definitionChanged =
+      resume !== undefined && this.#definition !== prelude.version;
     const command = driver.command({
       home: this.#home,
       prelude,
@@ -485,6 +643,7 @@ class LiveSession implements AdapterSession {
       prelude,
       exited: new Promise<void>((resolve) => (exited = resolve)),
       handle: undefined as unknown as SessionProcess,
+      connection: undefined as unknown as DriverConnection,
       resume,
       named: false
     };
@@ -495,6 +654,11 @@ class LiveSession implements AdapterSession {
         exit: (code, stderr) => this.#exited(process, code, stderr, exited)
       }
     );
+    process.connection = driver.connect(process.handle, {
+      prelude,
+      ...(resume ? { resume } : {}),
+      definitionChanged
+    });
     this.#process = process;
   }
 
@@ -535,14 +699,29 @@ class LiveSession implements AdapterSession {
 
   #line(text: string, process: LiveProcess): void {
     const run = this.#run;
-    if (!run) return;
-    for (const signal of run.read(text)) {
+    this.#apply(process.connection.read(text, run?.operationId), process, run);
+  }
+
+  /** What the CLI said, to the session and to the run open now, then whether that run is over. */
+  #apply(
+    signals: DriverSignal[],
+    process: LiveProcess,
+    run: Run | undefined
+  ): void {
+    for (const signal of signals) {
+      if (signal.kind === "conversation") {
+        process.named = true;
+        // Kept at the next sync, after the files it names.
+        this.#conversation = signal.id;
+        this.#definition = process.version;
+        continue;
+      }
+      if (signal.kind === "log") {
+        this.#context.log(signal.level, signal.message);
+        continue;
+      }
+      if (!run) continue;
       switch (signal.kind) {
-        case "conversation":
-          process.named = true;
-          // Kept at the next sync, after the files it names.
-          this.#conversation = signal.id;
-          break;
         case "line": {
           if (!run.lines.has(signal.id)) break;
           // A turn starting after an answer: that answer was not the run's last.
@@ -584,12 +763,12 @@ class LiveSession implements AdapterSession {
             label: this.#options.driver.label
           });
           break;
-        case "log":
-          this.#context.log(signal.level, signal.message);
+        case "ask":
+          this.#emit({ kind: "ask", askId: signal.id, ask: signal.ask });
           break;
       }
     }
-    if (run.settled()) {
+    if (run?.settled()) {
       const answer = run.answer;
       run.end(
         run.aborting
@@ -613,21 +792,34 @@ class LiveSession implements AdapterSession {
       try {
         const entries = await this.#mirror.collect();
         // After the files: a restore never holds a conversation without them.
-        const conversation = this.#conversation;
-        if (conversation !== this.#kept) {
-          const state: StateEntry = {
+        const state = this.#state();
+        if (
+          state.conversation !== this.#kept.conversation ||
+          state.definition !== this.#kept.definition
+        ) {
+          const entry: StateEntry = {
             kind: "state",
-            values: { conversation: conversation ?? null }
+            values: {
+              conversation: state.conversation ?? null,
+              definition: state.definition ?? null
+            }
           };
-          entries.push(state as unknown as JsonValue);
+          entries.push(entry as unknown as JsonValue);
         }
         if (entries.length > 0) this.#context.persist(entries);
-        this.#kept = conversation;
+        this.#kept = state;
       } catch (err) {
         this.#context.log("warn", `state not kept: ${String(err)}`);
       }
     });
     return this.#syncing;
+  }
+
+  #state(): { conversation?: string; definition?: string } {
+    return {
+      ...(this.#conversation ? { conversation: this.#conversation } : {}),
+      ...(this.#definition ? { definition: this.#definition } : {})
+    };
   }
 }
 

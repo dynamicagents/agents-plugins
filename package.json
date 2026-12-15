@@ -27,7 +27,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE"
   ],
   "exports": {
     "./browser": {
@@ -49,6 +50,14 @@
     "./claude-code/daemon": {
       "types": "./dist/claude-code/daemon/index.d.ts",
       "import": "./dist/claude-code/daemon/index.js"
+    },
+    "./codex": {
+      "types": "./dist/codex/index.d.ts",
+      "import": "./dist/codex/index.js"
+    },
+    "./codex/daemon": {
+      "types": "./dist/codex/daemon/index.d.ts",
+      "import": "./dist/codex/daemon/index.js"
     },
     "./computer": {
       "types": "./dist/computer/index.d.ts",
@@ -78,6 +87,7 @@
     "verify:references": "devkit-verify-references",
     "verify:peer-ranges": "devkit-verify-peer-ranges",
     "probe:claude-code": "npm run build && node scripts/probe-claude-code.mjs",
+    "probe:codex": "npm run build && node scripts/probe-codex.mjs",
     "probe:github-mcp": "node scripts/probe-github-mcp.mjs",
     "prepack": "npm run build && npm run verify:exports",
     "prepublishOnly": "npm run check && npm test",
@@ -87,7 +97,7 @@
     "@cloudflare/computer": "^0.8.0",
     "@cloudflare/sandbox": "^1.0.1",
     "@cloudflare/think": ">=0.23.0 <0.24.0",
-    "@dynamicagents/agents-core": ">=0.25.2 <0.26.0",
+    "@dynamicagents/agents-core": ">=0.26.0 <0.27.0",
     "agents": ">=0.33.0 <0.34.0",
     "ai": "^7.0.88",
     "just-bash": "^3.0.1",
@@ -103,7 +113,7 @@
     "@cloudflare/sandbox": "^1.0.1",
     "@cloudflare/think": "^0.23.0",
     "@cloudflare/vitest-plugin": "^1.4.4",
-    "@dynamicagents/agents-core": "^0.25.2",
+    "@dynamicagents/agents-core": "^0.26.0",
     "@dynamicagents/devkit": "^0.1.0",
     "@types/node": "^26.5.1",
     "agents": "^0.33.0",

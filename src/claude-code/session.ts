@@ -7,6 +7,9 @@ import {
 import { credentialHost, type CredentialLease } from "./egress.js";
 import type { Lead } from "./credentials.js";
 
+/** This harness's `kind`, which an identity it serves is kept on. */
+const CLAUDE_CODE_HARNESS = "claude-code";
+
 /**
  * A context's Claude Code session, in a sandbox of its own. A deployment
  * subclasses it with its sandbox config, whose `egress.rules` carry
@@ -49,6 +52,8 @@ export abstract class ClaudeCodeSession<Env extends object = Cloudflare.Env>
 }
 
 /** Core's `Harness` over a deployment's {@link ClaudeCodeSession} sandboxes: what its step agent's `harness()` returns. */
-export function claudeCodeHarness(options: SandboxHarnessOptions): Harness {
-  return sandboxHarness(options);
+export function claudeCodeHarness(
+  options: Omit<SandboxHarnessOptions, "kind">
+): Harness {
+  return sandboxHarness({ ...options, kind: CLAUDE_CODE_HARNESS });
 }
