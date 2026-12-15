@@ -37,7 +37,9 @@ export interface GatewayRoute {
   /**
    * The provider's paths this forwards, without the leading slash. Any other
    * is answered 404 and never sent, so a sandbox cannot spend on an endpoint
-   * no run needs.
+   * no run needs. The binding's native route takes the vendor's own path,
+   * `v1/` included, as agents' `resolveGatewayProvider` maps it; the REST
+   * URL's `openai` base is `api.openai.com/v1`, and drops it.
    */
   endpoints: readonly string[];
 }

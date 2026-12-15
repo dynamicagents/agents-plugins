@@ -365,8 +365,10 @@ try {
       if (gatewayLive) {
         const headers = new Headers(request.headers);
         headers.set("cf-aig-authorization", `Bearer ${gatewayLive.token}`);
+        // The REST URL's `openai` base is `api.openai.com/v1`, so its path
+        // drops the `v1/` the binding's native route takes whole.
         return fetch(
-          `https://gateway.ai.cloudflare.com/v1/${gatewayLive.account}/${gatewayLive.gateway}/openai/${endpoint}`,
+          `https://gateway.ai.cloudflare.com/v1/${gatewayLive.account}/${gatewayLive.gateway}/openai/${endpoint.replace(/^v1\//, "")}`,
           {
             method: request.method,
             headers,
