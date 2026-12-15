@@ -67,9 +67,11 @@ const MEMORY_FILES =
   /^(memory_summary\.md|MEMORY\.md|raw_memories\.md|(rollout_summaries|skills)\/.+|extensions\/[^/]+\/notes\/.+)$/;
 
 /**
- * Codex's own compaction prompt. `compact_prompt` replaces it rather than adding
- * to it, so a session with compaction instructions sends this and then them.
- * The probe checks it is still what Codex sends with none.
+ * Codex's own compaction prompt, copied under Apache-2.0 from
+ * https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/compact/prompt.md
+ * with the attribution in `NOTICE`. `compact_prompt` replaces it rather than
+ * adding to it, so a session with compaction instructions sends this and then
+ * them. The probe checks it is still what Codex sends with none.
  */
 export const CODEX_COMPACT_PROMPT =
   "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:\n- Current progress and key decisions made\n- Important context, constraints, or user preferences\n- What remains to be done (clear next steps)\n- Any critical data, examples, or references needed to continue\n\nBe concise, structured, and focused on helping the next LLM seamlessly continue the work.";
