@@ -39,7 +39,12 @@ import { VERIFIED_CODEX_VERSION } from "../verified.js";
 export interface CodexDriverOptions {
   /** Reported in the daemon's `hello`, and what the sandbox's config names as its adapter. */
   id?: string;
-  /** Unset, Codex picks the account's default. */
+  /**
+   * A model the {@link provider} serves. Unset, Codex asks for its own
+   * default, which can be newer than what the API serves: on the default
+   * provider, through AI Gateway, Unified Billing refuses such a model
+   * (error 2049).
+   */
   model?: string;
   /** `model_reasoning_effort`: one of the levels the model lists. Unset, the model's default. */
   effort?: string;

@@ -18,7 +18,8 @@
  * platform's interception: the model's through the real `sandboxEgress` and
  * `codexEgress` to an `AI` binding, which is a fake Responses API, or with
  * `--live` AI Gateway's REST endpoint for the gateway `AI_GATEWAY` (default
- * `default`) on `CLOUDFLARE_ACCOUNT_ID`, authorized by `AI_GATEWAY_TOKEN`; and
+ * `default`) on `CLOUDFLARE_ACCOUNT_ID`, authorized by `AI_GATEWAY_TOKEN`, on
+ * the model `CODEX_MODEL`; and
  * the session's own tools to a minimal MCP server.
  *
  * Offline, one session runs: a plain run; an input steered in while a tool
@@ -182,12 +183,17 @@ const gatewayLive = live
   ? {
       account: process.env.CLOUDFLARE_ACCOUNT_ID,
       gateway: process.env.AI_GATEWAY ?? "default",
-      token: process.env.AI_GATEWAY_TOKEN
+      token: process.env.AI_GATEWAY_TOKEN,
+      model: process.env.CODEX_MODEL
     }
   : undefined;
-if (gatewayLive && (!gatewayLive.account || !gatewayLive.token))
+if (
+  gatewayLive &&
+  (!gatewayLive.account || !gatewayLive.token || !gatewayLive.model)
+)
   fail(
-    "--live needs CLOUDFLARE_ACCOUNT_ID and AI_GATEWAY_TOKEN in the environment."
+    "--live needs CLOUDFLARE_ACCOUNT_ID, AI_GATEWAY_TOKEN and CODEX_MODEL in the " +
+      "environment: a model the gateway serves, as a deployment names one."
   );
 /** The sandbox the probe's routes name, which the gateway's metadata carries. */
 const SANDBOX_NAME = "PROBE_SANDBOX/probe";
@@ -205,6 +211,7 @@ for (const name of [
   "CLOUDFLARE_ACCOUNT_ID",
   "AI_GATEWAY",
   "AI_GATEWAY_TOKEN",
+  "CODEX_MODEL",
   "CODEX_HOME",
   "CODEX_API_KEY",
   "OPENAI_API_KEY",
@@ -398,6 +405,7 @@ try {
   const adapter = sessionAdapter({
     driver: codexDriver({
       id: "probe",
+      ...(gatewayLive ? { model: gatewayLive.model } : {}),
       env: {
         HTTP_PROXY: proxyUrl,
         http_proxy: proxyUrl,
