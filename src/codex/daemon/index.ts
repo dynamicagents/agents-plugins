@@ -39,7 +39,11 @@ import { VERIFIED_CODEX_VERSION } from "../verified.js";
 export interface CodexDriverOptions {
   /** Reported in the daemon's `hello`, and what the sandbox's config names as its adapter. */
   id?: string;
-  /** Unset, Codex picks the account's default. */
+  /**
+   * A model the gateway serves. Unset, Codex asks for its own default, which
+   * can be a model the API does not serve yet: Unified Billing refuses one it
+   * does not serve (error 2049).
+   */
   model?: string;
   /** `model_reasoning_effort`: one of the levels the model lists. Unset, the model's default. */
   effort?: string;

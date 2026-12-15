@@ -320,7 +320,8 @@ before an abort; a new Definition version; and `/compact`. The session then move
 new container twice, the second time with nothing new for Codex's memory, and a session
 whose conversation is gone starts anew.
 `--live` runs the plain run, the new version, the new container and the missing
-conversation.
+conversation, on the model `CODEX_MODEL` names, as a deployment names one: Codex's own
+default can be a model the gateway does not serve.
 
 **It fails when:**
 

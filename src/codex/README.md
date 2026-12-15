@@ -182,9 +182,16 @@ is for core's own models. And an image whose daemon runs the driver, from
 `VERIFIED_CODEX_VERSION`:
 
 ```ts
-// The image's daemon entry, bundled by the deployment.
-serveSandboxDaemon({ driver: codexDriver({ id: "codex", effort: "high" }) });
+// The image's daemon entry, bundled by the deployment. CODEX_MODEL is the
+// deployment's own: a model its gateway serves.
+serveSandboxDaemon({
+  driver: codexDriver({ id: "codex", model: CODEX_MODEL, effort: "high" })
+});
 ```
+
+**Name the model.** Unset, Codex asks for its own default, which can be a model the
+API does not serve yet, and Unified Billing refuses one it does not serve (error
+2049).
 
 A deployment's `env` for the driver cannot set `CODEX_HOME`: the daemon mirrors only
 the conversations and the memory baseline under the session's own.
