@@ -4,19 +4,6 @@ A core **harness** whose sessions are the **Claude Code CLI**: one context, one
 [`/sandbox`](../sandbox/) container, one long-lived `claude -p` that takes new
 input while it works.
 
-## Why this exists
-
-A Claude **subscription** credential does not work for raw Messages API calls on
-a frontier model. Every Opus call returns `429` in ~10 ms at zero tokens, and
-Sonnet follows; Haiku 4.5 is the sole exception, and it rejects the
-`output_config.effort` field a reasoning agent is built around. Holding two
-credentials on separate accounts does not clear it — both refuse the same request.
-
-The same credential, sent by the Claude Code client, succeeds: Opus 5, Sonnet 5
-and Haiku 4.5 all answer, at `service_tier: standard`. **The harness is the
-unlock, not the credential.** So the way to reach those models on a subscription
-is to run the sanctioned client, which is what this plugin makes delegable.
-
 ## The shape: a session sandbox per context
 
 Claude Code brings its own tools, its own loop and its own context management, so
@@ -31,7 +18,8 @@ to the step agent are `SessionRuns` and `SessionEventOutbox` from
 `@dynamicagents/agents-core/harness`, so a run here settles exactly as a `think`
 session's does. The mechanism between the two is
 [`/sandbox`](../sandbox/)'s, and names no CLI; this subpath is the Claude-specific
-half: the driver the image's daemon runs, the credential swap, and the parse.
+half: the driver the image's daemon runs, the egress rule for the model's host,
+and the parse.
 
 **Input steers.** An input that arrives while a run is working is written to the
 CLI's stdin at once, under an id of its own. A line written while a tool runs is
@@ -66,18 +54,29 @@ Two nested notions of "subagent" that must never be conflated:
 | Cancellable by Dynamic Agents | yes                      | **no**                        |
 | Bounded by                    | the step agent's run     | `CLAUDE_CODE_MAX_*`, advisory |
 
-## The credential never enters the container
+## No credential enters the container
 
 The container is an arbitrary-code-execution environment by design: `npm ci` runs
 whatever `postinstall` a cloned repository ships, and the agent runs that
 repository's own build and test commands. So nothing secret goes in it.
 
-The CLI launches with `CREDENTIAL_PLACEHOLDER`, and the driver points it at
-`ANTHROPIC_PLACEHOLDER_HOST` over plain HTTP. The sandbox intercepts that host
-into its egress entrypoint on the **Worker** side, where `claudeCodeEgress`
-sets the pool's lead as the Bearer, on its way to `api.anthropic.com`, and rotates
-to the next credential when Anthropic says the current one's bucket is spent (see
-below). Nothing in the container terminates TLS for Anthropic.
+The CLI is pointed at `ANTHROPIC_PLACEHOLDER_HOST` over plain HTTP, with
+`API_KEY_PLACEHOLDER` as its key. Both come from `claudeCodeEgress`'s `env`, which
+reaches every turn, and the driver refuses either in its own `env`. The sandbox
+intercepts that host into its egress entrypoint on the **Worker** side, where the
+rule drops the key and forwards the call through the Worker's `AI` binding to AI
+Gateway. The gateway authenticates it, with Unified Billing or a key stored in the
+gateway, so no provider key exists anywhere a sandbox reaches. Nothing in the
+container terminates TLS for Anthropic.
+
+Only `v1/messages` is forwarded; any other path the CLI asks the host for is
+answered `404` and never sent. Each forwarded call carries `cf-aig-metadata`
+naming its sandbox, so a line in the gateway's logs leads back to its session.
+
+**The rule is the one place the CLI's credential comes from.** A deployment whose
+model calls authenticate some other way lists its own rule for
+`ANTHROPIC_PLACEHOLDER_HOST` in place of `claudeCodeEgress`, with the `env` that
+mode needs; the sandbox refuses two rules for one host.
 
 A `postinstall` that dumps its environment learns the placeholder and nothing
 else. GitHub, as the deployment's account for a session that pushes its branch
@@ -85,71 +84,18 @@ and opens its pull request, is [`/repo-github`](../repo-github/)'s egress rule:
 the same swap, for GitHub's hosts.
 
 **Every other host is reached directly, unrestricted.** A curated list is
-permanently wrong for a coding agent — `esbuild`, `swc` and `sharp` fetch prebuilt
+permanently wrong for a coding agent: `esbuild`, `swc` and `sharp` fetch prebuilt
 binaries from release CDNs, Playwright downloads browsers from a third host,
 corepack fetches package managers, and reading documentation is part of the job.
 What that gives up is a bound on exfiltration: the container holds the checkout
 and can send it anywhere. So the containment here is _"the container holds no
 credential"_, and nothing more.
 
-### The 5-hour and weekly limits: rotate, do not predict
-
-A Claude subscription has a rolling 5-hour bucket and a weekly one. Neither is
-readable, and an estimate of spend is the wrong instrument twice over: it is a
-guess about a bucket nobody can see, and it only moves when a run _ends_ (usage is
-learned from the terminal `result` event), so it is never a cap on spend at all —
-only a gate on starting.
-
-The egress sees Anthropic's actual response, which is the one place the bucket
-announces itself, exactly, the moment it is empty. So the credential is a
-**pool**:
-
-```
-429 (reset 4h out)  →  mark entry 0 spent until its reset
-                    →  the lead becomes entry 1
-                    →  return the 429 with `retry-after: 1`
-                    →  Claude Code's own retry lands on entry 1
-```
-
-The `retry-after` rewrite is what turns the client's existing retry into the
-rotation, and it is why nothing here buffers a request body. Left at the
-upstream's value — four hours — the client would sleep inside the container
-holding a turn open, which is a stall rather than a rotation.
-
-Three behaviours are worth knowing before you rely on it:
-
-- **A short `retry-after` is not exhaustion.** Under a minute is read as an
-  ordinary slow-down and forwarded untouched. Rotating on a speed bump would
-  retire a working credential for whatever window the header named, and with a
-  small pool two of those would empty it.
-- **A `401` retires an entry until the next session**, rather than until a
-  reset — a revoked credential does not heal on a timer. A `403` retires
-  nothing; `readRefusal` says why. The `401` is rewritten to a `429` on the way
-  out, because a client does not retry a `401` and would otherwise fail the run
-  on a credential the egress has already stopped using.
-- **When every entry is spent**, a `429` names the earliest reset, so the run
-  ends cleanly having said when to come back. When every entry is _rejected_ it
-  is a `500` instead, because that one needs an operator and a `429` would hide
-  it behind a retry loop.
-
-**A mark lasts one run.** `ClaudeCodeSession` calls the pool's `admit()` as each
-run's prelude is read, which forgets every mark, so that run's first model call
-asks Anthropic again. A
-plan upgrade, extra usage switched on, or an early reset makes a stored `resetAt`
-wrong, and trusting it would refuse work Anthropic would serve, for hours. Asking
-again costs one free `429` per credential that is still spent. The rest is in
-`credentials.ts`.
-
-The pool lives in the session sandbox, through `credentialHost`: each session
-learns a rotation independently, which costs one wasted `429` per session per
-rotation and saves a Durable Object class, a binding and an RPC on the rotation
-path. The egress logs every `401`/`403`/`429` whole, headers and body, so a
-refusal of any other shape arrives named.
-
 ## What a deployment provides
 
-A session class, its egress entrypoint, and a step agent whose harness is the
-sessions:
+An `AI` binding in `wrangler.jsonc`, which the model calls go through, and a
+gateway that can pay for them. Then a session class, its egress entrypoint, and a
+step agent whose harness is the sessions:
 
 ```ts
 import { WorkerEntrypoint } from "cloudflare:workers";
@@ -173,10 +119,6 @@ const RULES = [
 ];
 
 export class CoderSession extends ClaudeCodeSession<Env> {
-  protected claudeCredentials() {
-    return [this.env.CLAUDE_CODE_OAUTH_TOKEN_1].filter(Boolean);
-  }
-
   protected sandboxConfig(): SandboxObjectConfig {
     return {
       label: "coder",
@@ -219,7 +161,8 @@ class Coder extends StepAgent<Env> {
 }
 ```
 
-And an image whose daemon runs the driver, from
+`claudeCodeEgress({ gateway })` names the gateway; it is `"default"` when
+omitted, as it is for core's own models. And an image whose daemon runs the driver, from
 `@dynamicagents/agents-plugins/claude-code/daemon`, with the CLI installed at
 `VERIFIED_CLAUDE_CODE_VERSION`:
 
@@ -297,22 +240,23 @@ session's footer, so a run that did nothing says so somewhere.
 So the mode is `bypassPermissions`, and the narrower modes are not
 alternatives:
 
-| mode                | what a session can do                                                                                  |
-| ------------------- | ------------------------------------------------------------------------------------------------------ |
-| `default`           | read only — everything else is auto-denied                                                             |
-| `acceptEdits`       | edit files; `npm ci`, `git` and the test suite still denied                                            |
-| `dontAsk`           | "deny if not pre-approved" — the default's behaviour, named                                            |
-| `manual`            | documented by the CLI and unexercised here — whatever it would prompt for, headless denies             |
-| `plan`              | reads and produces a plan, changing nothing, and waits for an approval nobody headless can give        |
-| `auto`              | a model classifier rules on each call, spending the same subscription bucket the session is drawing on |
-| `bypassPermissions` | the whole job                                                                                          |
+| mode                | what a session can do                                                                           |
+| ------------------- | ----------------------------------------------------------------------------------------------- |
+| `default`           | read only — everything else is auto-denied                                                      |
+| `acceptEdits`       | edit files; `npm ci`, `git` and the test suite still denied                                     |
+| `dontAsk`           | "deny if not pre-approved" — the default's behaviour, named                                     |
+| `manual`            | documented by the CLI and unexercised here — whatever it would prompt for, headless denies      |
+| `plan`              | reads and produces a plan, changing nothing, and waits for an approval nobody headless can give |
+| `auto`              | a model classifier rules on each call, billed as the session's own model calls are              |
+| `bypassPermissions` | the whole job                                                                                   |
 
 What makes bypassing acceptable is not the flag being careful. It is that the
-container has nothing left to protect: it holds no credential — the real one is
-swapped in by the egress on the Worker side — and it already runs a cloned
+container has nothing left to protect: it holds no credential, since the egress
+authenticates its model calls on the Worker side, and it already runs a cloned
 repository's `postinstall` and its test suite, which is arbitrary code execution
 by design. Gating the agent's own edits while those doors stand open costs the
-agent its job and buys nothing. Containment is the credential swap.
+agent its job and buys nothing. Containment is the container holding no
+credential.
 
 ## Costs
 
@@ -325,19 +269,12 @@ burst billed **twenty** raw input tokens against 187,130 cache reads. On anythin
 short the prefix is the bill, which is why a long-lived process that keeps its
 cache warm between runs matters.
 
-**A 5-hour session is worth roughly $10 of Opus-equivalent.** Usage draws the
-interactive session bucket, so agent work competes with whoever is using Claude
-Code at their desk — expect about one substantial session per window, per
-credential in the pool. Rotation does not create allowance; it moves to the next
-bucket when one runs out, and then stops cleanly.
-
 **`effort` multiplies all of that.** The level is per turn, so it compounds over
 a session rather than being paid once, and the client's own cost table is where
 the multiple is legible: against `high`, which is what the frontier models
-default to, Opus 5 prices `xhigh` at 1.6x and `max` at 1.7x. Set against a bucket
-nobody can read, that is a choice about how many sessions a credential holds.
-Depth is usually the right thing to buy here — a coding run that finishes is
-worth more than two that half-finish — but it is bought, not free.
+default to, Opus 5 prices `xhigh` at 1.6x and `max` at 1.7x. Depth is usually the
+right thing to buy here, since a coding run that finishes is worth more than two
+that half-finish, but it is bought, not free.
 
 ## What this deliberately does not do
 
@@ -346,22 +283,15 @@ worth more than two that half-finish — but it is bought, not free.
   repository. The container already runs the repo's `postinstall` and its test
   suite, so suppressing `.claude/` closes one door while the others stand open by
   design — it costs the agent its context and buys nothing. Containment is the
-  credential swap. A deployment's `env` cannot set `CLAUDE_CONFIG_DIR`: the
-  daemon mirrors only each session's `.claude/projects`, so a moved one is a
-  conversation a lost container cannot resume.
-- **No claude.ai login flow, ever.** Credentials are BYO-paste from
-  `claude setup-token`. Anthropic does not allow third-party developers to offer
-  claude.ai login or subscription rate limits for their products.
-- **No metering in the egress.** The bucket says when it is empty, and rotation
-  acts on that. See above.
+  container holding no credential. A deployment's `env` cannot set
+  `CLAUDE_CONFIG_DIR`: the daemon mirrors only each session's `.claude/projects`,
+  so a moved one is a conversation a lost container cannot resume.
+- **No metering in the egress.** The gateway logs every call with its tokens and
+  cost, under the sandbox that made it, and a limit on spend is the gateway's
+  configuration.
 - **No `--max-turns`.** A ceiling on the outer session's turns bounds nothing
   the package can see: Claude Code's own subagent tree is invisible to the agent
   running the session and multiplies whatever the flag says. What it does instead
   is stop a long session mid-edit at a number picked without reference to the
   task, leaving a half-finished checkout that costs more to read than the turns
   saved. The step agent's run is the ceiling, and its abort stops the turn.
-
-> A deployment-wide subscription token means one person's plan backs everyone
-> using that deployment. That is fine for a single-operator fork and it is the
-> shape Anthropic's terms target for multi-tenant. Per-human scoping is not
-> expressible today.

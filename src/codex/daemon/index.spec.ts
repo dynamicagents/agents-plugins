@@ -5,12 +5,14 @@ import type { RunPrelude } from "../../sandbox/session/wire.js";
 import { MemoryFs } from "../../../test/sandbox/fake-cli.js";
 import { TEST_DEFINITION } from "../../../test/sandbox/definition.js";
 import { itemCompletedCard } from "../cards.js";
-import {
-  ACCOUNT_PLACEHOLDER,
-  OPENAI_PLACEHOLDER_HOST
-} from "../placeholder.js";
+import { OPENAI_PLACEHOLDER_HOST } from "../placeholder.js";
 import { VERIFIED_CODEX_VERSION } from "../verified.js";
-import { CODEX_COMPACT_PROMPT, codexDriver } from "./index.js";
+import {
+  API_PROVIDER,
+  CODEX_COMPACT_PROMPT,
+  codexDriver,
+  type CodexProvider
+} from "./index.js";
 
 /**
  * Codex as a session sandbox's CLI: the process the driver launches, the home
@@ -138,22 +140,60 @@ describe("the home it renders", () => {
     return { fs, config: fs.text(`${HOME}/.codex/config.toml`)! };
   };
 
-  it("points the model at ChatGPT's backend through the placeholder host, approves everything, and leaves Codex's own tools at its defaults", async () => {
-    const { config } = await rendered();
-    const base = `http://${OPENAI_PLACEHOLDER_HOST}/backend-api`;
-    expect(config).toContain(`model_provider = "chatgpt"`);
+  it("points the model at the Responses API through the placeholder host with no key, approves everything, and leaves Codex's own tools at its defaults", async () => {
+    const { fs, config } = await rendered();
+    expect(config).toContain(`model_provider = "harness"`);
     expect(config).toContain(`model = "gpt-test"`);
     expect(config).toContain(`model_reasoning_effort = "high"`);
     expect(config).toContain(`approval_policy = "never"`);
     expect(config).toContain(`sandbox_mode = "danger-full-access"`);
-    expect(config).toContain(`chatgpt_base_url = "${base}/"`);
+    // Not "OpenAI": Codex takes a provider of that name for OpenAI's own, and
+    // compacts on OpenAI's servers, which reads no `compact_prompt`.
     expect(config).toContain(
-      `[model_providers.chatgpt]\nname = "ChatGPT"\nbase_url = "${base}/codex"\nwire_api = "responses"\nrequires_openai_auth = true`
+      `[model_providers.harness]\nname = "AI Gateway"\nbase_url = "http://${OPENAI_PLACEHOLDER_HOST}/v1"\nwire_api = "responses"\n`
     );
+    expect(config).not.toMatch(/env_key|requires_openai_auth|chatgpt_base_url/);
+    expect(fs.text(`${HOME}/.codex/auth.json`)).toBeNull();
     // Its question tool, sub-agents, sleep and goals keep Codex's defaults.
     expect(config).not.toMatch(
       /request_user_input|\[tools|\[agents\]|sleep_tool|goals/
     );
+    // Plugins it would sync from OpenAI's marketplace are off.
+    expect(config).toContain("plugins = false");
+  });
+
+  it("renders a provider the deployment gives it: its table, its settings and its files", async () => {
+    const provider: CodexProvider = {
+      id: "own",
+      settings: [`own_setting = "x"`],
+      table: [`name = "Own"`, `base_url = "http://own.internal/v1"`],
+      files: (now) => ({ "auth.json": `{"at":${now}}`, "dir/f.txt": "f" })
+    };
+    const fs = new MemoryFs();
+    await codexDriver({ provider }).render(prelude(), HOME, fs);
+    const config = fs.text(`${HOME}/.codex/config.toml`)!;
+    expect(config).toContain(`model_provider = "own"`);
+    expect(config).toContain(
+      `[model_providers.own]\nname = "Own"\nbase_url = "http://own.internal/v1"\n`
+    );
+    // A top-level key, before the first table.
+    const setting = config.indexOf(`own_setting = "x"`);
+    expect(setting).toBeGreaterThanOrEqual(0);
+    expect(setting).toBeLessThan(config.indexOf("["));
+    expect(config).not.toContain(API_PROVIDER.table[0]);
+    expect(fs.text(`${HOME}/.codex/auth.json`)).toMatch(/^\{"at":\d+\}$/);
+    expect(fs.text(`${HOME}/.codex/dir/f.txt`)).toBe("f");
+  });
+
+  it("refuses a provider whose id is not a bare key, or whose file leaves CODEX_HOME", async () => {
+    expect(() =>
+      codexDriver({ provider: { ...API_PROVIDER, id: "a.b" } })
+    ).toThrow(/provider's id/);
+    await expect(
+      codexDriver({
+        provider: { ...API_PROVIDER, files: () => ({ "../x": "y" }) }
+      }).render(prelude(), HOME, new MemoryFs())
+    ).rejects.toThrow(/not a path under CODEX_HOME/);
   });
 
   it("offers the session's tools and the Definition's streamable servers, approved, and says which it leaves out", async () => {
@@ -231,28 +271,6 @@ describe("the home it renders", () => {
       .find((l) => l.startsWith("compact_prompt = "))!;
     expect(JSON.parse(line.slice("compact_prompt = ".length))).toBe(
       `${CODEX_COMPACT_PROMPT}\n\nkeep "the plan"`
-    );
-  });
-
-  it("signs Codex in with placeholders only", async () => {
-    const { fs } = await rendered();
-    const auth = JSON.parse(fs.text(`${HOME}/.codex/auth.json`)!) as {
-      auth_mode: string;
-      tokens: Record<string, string>;
-    };
-    expect(auth.auth_mode).toBe("chatgpt");
-    expect(auth.tokens.account_id).toBe(ACCOUNT_PLACEHOLDER);
-    expect(auth.tokens.refresh_token).toBe("rt-placeholder");
-    const claims = JSON.parse(
-      atob(
-        auth.tokens
-          .access_token!.split(".")[1]!
-          .replace(/-/g, "+")
-          .replace(/_/g, "/")
-      )
-    ) as Record<string, Record<string, string>>;
-    expect(claims["https://api.openai.com/auth"]!.chatgpt_account_id).toBe(
-      ACCOUNT_PLACEHOLDER
     );
   });
 

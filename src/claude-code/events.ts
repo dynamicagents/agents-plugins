@@ -102,7 +102,7 @@ export interface ClaudeCodeUsage {
 }
 
 /**
- * What the client knows about the subscription bucket it is drawing on.
+ * What the client knows about the rate-limit bucket it is drawing on.
  *
  * The one thing on this stream that is about the *deployment* rather than the
  * run. It is read from the headers of Anthropic's own responses, so it says
@@ -134,9 +134,8 @@ export type ClaudeCodeEvent =
       permissionMode?: string;
     }
   /**
-   * The subscription bucket, as the client sees it. Carried rather than acted
-   * on here — {@link describe} decides what a reader is told, and the caller
-   * decides what the credential pool is told.
+   * The rate-limit bucket, as the client sees it. Carried rather than acted on
+   * here: {@link describe} decides what a reader is told.
    */
   | { kind: "rateLimit"; info: RateLimitInfo }
   /** One `text` block of an assistant message, verbatim — it is markdown. */
@@ -610,7 +609,7 @@ export function parseStream(buffer: string, clock?: ParseClock): ParsedStream {
        * line and warns. A recognised shape parsed in the wrong place is
        * therefore indistinguishable from a schema that moved — the drain reports
        * a steady `skipped` on every session, and the reading it is dropping is
-       * the only free view of the subscription bucket anything here gets.
+       * the only free view of the rate-limit bucket anything here gets.
        */
       case "rate_limit_event": {
         const info = readRateLimit(event);
@@ -697,9 +696,6 @@ export const RATE_LIMIT_OK = "allowed";
  * `allowed_warning` once the bucket is nearly spent, and `rejected` once
  * Anthropic has refused a request.
  *
- * **None of them retires a credential.** `rejected` follows a refusal the
- * egress gateway has already read off the response itself — see `readRefusal`
- * in `./credentials.ts` — so acting on it again would add nothing.
  */
 export const RATE_LIMIT_STATUSES: ReadonlySet<string> = new Set([
   RATE_LIMIT_OK,
@@ -854,7 +850,7 @@ function describe(event: ClaudeCodeEvent): Omit<NoteData, "key"> | undefined {
         ? undefined
         : {
             text:
-              `the ${event.info.rateLimitType ?? "subscription"} limit reports "${event.info.status}"` +
+              `the ${event.info.rateLimitType ?? "rate"} limit reports "${event.info.status}"` +
               (event.info.resetsAt === undefined
                 ? ""
                 : ` until ${new Date(event.info.resetsAt * 1000).toISOString()}`)

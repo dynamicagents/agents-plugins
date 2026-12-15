@@ -33,7 +33,7 @@ import {
   type Card,
   type Item
 } from "../cards.js";
-import { OPENAI_PLACEHOLDER_HOST, placeholderAuth } from "../placeholder.js";
+import { OPENAI_PLACEHOLDER_HOST } from "../placeholder.js";
 import { VERIFIED_CODEX_VERSION } from "../verified.js";
 
 export interface CodexDriverOptions {
@@ -47,7 +47,50 @@ export interface CodexDriverOptions {
   author?: { name: string; email: string };
   /** More environment for the session. Never a credential: it is the container's. */
   env?: Readonly<Record<string, string>>;
+  /**
+   * Where Codex's model is, and what it signs in with: what the sandbox's
+   * egress rule for {@link OPENAI_PLACEHOLDER_HOST} expects. Default
+   * {@link API_PROVIDER}, which `codexEgress` serves.
+   */
+  provider?: CodexProvider;
 }
+
+/**
+ * A model provider for Codex, rendered into its home before every run. Codex
+ * reads its provider from `config.toml`, and a sign-in from a file beside it,
+ * so a provider is lines and files rather than environment.
+ */
+export interface CodexProvider {
+  /** Its key under `[model_providers]`, which `model_provider` names. */
+  id: string;
+  /**
+   * The lines of its `[model_providers.<id>]` table. A `name` of `OpenAI`
+   * makes Codex compact on OpenAI's servers, which ignores `compact_prompt`.
+   */
+  table: readonly string[];
+  /** Top-level `config.toml` lines it needs beside the table. */
+  settings?: readonly string[];
+  /**
+   * Files written under `CODEX_HOME` before each run, by their path there,
+   * such as a placeholder `auth.json`. Never a credential: the container can
+   * read them.
+   */
+  files?(now: number): Readonly<Record<string, string>>;
+}
+
+/**
+ * The Responses API at {@link OPENAI_PLACEHOLDER_HOST}, with no key: the
+ * gateway `codexEgress` forwards to pays. Codex asks a provider like this one
+ * for nothing but `responses`.
+ */
+export const API_PROVIDER: CodexProvider = {
+  id: "harness",
+  table: [
+    `name = "AI Gateway"`,
+    `base_url = "http://${OPENAI_PLACEHOLDER_HOST}/v1"`,
+    `wire_api = "responses"`
+  ]
+};
 
 /** Codex's home, under the session's: what `CODEX_HOME` names. */
 const CODEX_DIR = ".codex";
@@ -76,10 +119,7 @@ const MEMORY_FILES =
 export const CODEX_COMPACT_PROMPT =
   "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:\n- Current progress and key decisions made\n- Important context, constraints, or user preferences\n- What remains to be done (clear next steps)\n- Any critical data, examples, or references needed to continue\n\nBe concise, structured, and focused on helping the next LLM seamlessly continue the work.";
 
-/** The provider the config names: ChatGPT's backend, at the placeholder host. */
-const PROVIDER = "chatgpt";
-
-/** A server name Codex takes as a bare TOML key and in its tool names. */
+/** A name Codex takes as a bare TOML key: an MCP server's, also in its tool names, and a provider's. */
 const SERVER_NAME = /^[A-Za-z0-9_-]+$/;
 
 /**
@@ -122,6 +162,11 @@ export function codexDriver(options: CodexDriverOptions = {}): SessionDriver {
         "sandbox keeps for a lost container to resume from"
     );
   }
+  const provider = options.provider ?? API_PROVIDER;
+  if (!SERVER_NAME.test(provider.id))
+    throw new Error(
+      `codex: the provider's id "${provider.id}" is a TOML table key: letters, digits, "-" and "_"`
+    );
   return {
     id: options.id ?? "codex",
     version: VERIFIED_CODEX_VERSION,
@@ -192,7 +237,7 @@ function servers(prelude: RunPrelude): {
 
 /**
  * The Definition, in Codex's home: `config.toml`, owned whole by this driver
- * and written every run; the placeholder sign-in; and the skills.
+ * and written every run; the provider's files; and the skills.
  *
  * - `approval_policy = "never"` and `danger-full-access`: every command runs,
  *   bounded by the container and its egress, which is what `/claude-code`'s
@@ -203,6 +248,9 @@ function servers(prelude: RunPrelude): {
  *   person mid-turn, whose message is said; sub-agents, sleep and goals.
  * - `harness` is core's tools at the session host. MCP tools are deferred, and
  *   the server's instructions are what names them to the model.
+ * - No plugins: Codex would sync a marketplace OpenAI curates, from ChatGPT's
+ *   backend and GitHub, and offer what it installs. What the model is offered
+ *   beyond Codex's own tools is the Definition's.
  */
 async function render(
   options: CodexDriverOptions,
@@ -210,30 +258,28 @@ async function render(
   home: string,
   fs: SessionFs
 ): Promise<void> {
-  const base = `http://${OPENAI_PLACEHOLDER_HOST}/backend-api`;
+  const provider = options.provider ?? API_PROVIDER;
   const lines = [
-    `model_provider = "${PROVIDER}"`,
+    `model_provider = ${toml(provider.id)}`,
     ...(options.model ? [`model = ${toml(options.model)}`] : []),
     ...(options.effort
       ? [`model_reasoning_effort = ${toml(options.effort)}`]
       : []),
     `approval_policy = "never"`,
     `sandbox_mode = "danger-full-access"`,
-    `chatgpt_base_url = "${base}/"`,
+    ...(provider.settings ?? []),
     ...(prelude.compactInstructions
       ? [
           `compact_prompt = ${toml(`${CODEX_COMPACT_PROMPT}\n\n${prelude.compactInstructions}`)}`
         ]
       : []),
     "",
-    `[model_providers.${PROVIDER}]`,
-    `name = "ChatGPT"`,
-    `base_url = "${base}/codex"`,
-    `wire_api = "responses"`,
-    `requires_openai_auth = true`,
+    `[model_providers.${provider.id}]`,
+    ...provider.table,
     "",
     "[features]",
-    `memories = ${prelude.memory !== null}`
+    `memories = ${prelude.memory !== null}`,
+    "plugins = false"
   ];
   const mcp = [
     { name: "harness", url: `http://${SESSION_HOST}${SESSION_PATHS.tools}` },
@@ -249,7 +295,15 @@ async function render(
   }
   const codex = `${home}/${CODEX_DIR}`;
   await fs.write(`${codex}/config.toml`, `${lines.join("\n")}\n`);
-  await fs.write(`${codex}/auth.json`, placeholderAuth(Date.now()));
+  for (const [path, content] of Object.entries(
+    provider.files?.(Date.now()) ?? {}
+  )) {
+    if (path.startsWith("/") || path.split("/").includes(".."))
+      throw new Error(
+        `codex: the provider's file "${path}" is not a path under CODEX_HOME`
+      );
+    await fs.write(`${codex}/${path}`, content);
+  }
 
   const skills = `${codex}/skills`;
   for (const name of await readJson<unknown[]>(

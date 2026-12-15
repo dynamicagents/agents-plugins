@@ -31,10 +31,6 @@ import {
   type ClaudeCodeEvent,
   type ClaudeCodeResult
 } from "../events.js";
-import {
-  ANTHROPIC_PLACEHOLDER_HOST,
-  CREDENTIAL_PLACEHOLDER
-} from "../placeholder.js";
 import { VERIFIED_CLAUDE_CODE_VERSION } from "../verified.js";
 
 export interface ClaudeCodeDriverOptions {
@@ -49,9 +45,21 @@ export interface ClaudeCodeDriverOptions {
   /** Caps on the CLI's own subagent tree, which the run's transcript does not show. */
   maxSubagentDepth?: number;
   maxConcurrentSubagents?: number;
-  /** More environment for the session. Never a credential: it is the container's. */
+  /**
+   * More environment for the session. Never a credential: it is the
+   * container's. Where the model is and what the CLI signs in with are the
+   * sandbox's egress rule's (`../egress.ts`), so those keys are refused here.
+   */
   env?: Readonly<Record<string, string>>;
 }
+
+/** What decides where the CLI's model calls go and what they carry. */
+const EGRESS_KEYS = [
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN"
+];
 
 /** The session's own files, under its home: none of them mirrored. */
 const HARNESS_DIR = ".harness";
@@ -67,6 +75,14 @@ export function claudeCodeDriver(
       "claude-code: CLAUDE_CONFIG_DIR cannot be set through `env`: each session " +
         "keeps its conversations under its own home's .claude/projects, which " +
         "is what the sandbox keeps for a lost container to resume from"
+    );
+  }
+  const egress = EGRESS_KEYS.filter((key) => key in (options.env ?? {}));
+  if (egress.length > 0) {
+    throw new Error(
+      `claude-code: ${egress.join(", ")} cannot be set through \`env\`: the ` +
+        "sandbox's egress rule for the model's host sets them, and its own " +
+        "host is the only one the container can send a credential to"
     );
   }
   return {
@@ -183,8 +199,8 @@ function argv(
  * an amend or a rebase keeps the author and stamps a fresh committer. Applied
  * after `env`, so the four keys are one answer.
  *
- * The credential and its base URL are applied last, so a deployment's `env`
- * cannot point the CLI at a real one.
+ * Where the model is and the placeholder credential are the egress rule's
+ * `env`, which the daemon's own environment carries to every turn.
  */
 function sessionEnv(options: ClaudeCodeDriverOptions): Record<string, string> {
   const author = options.author;
@@ -211,9 +227,7 @@ function sessionEnv(options: ClaudeCodeDriverOptions): Record<string, string> {
           GIT_COMMITTER_NAME: author.name,
           GIT_COMMITTER_EMAIL: author.email
         }
-      : {}),
-    ANTHROPIC_BASE_URL: `http://${ANTHROPIC_PLACEHOLDER_HOST}`,
-    CLAUDE_CODE_OAUTH_TOKEN: CREDENTIAL_PLACEHOLDER
+      : {})
   };
 }
 

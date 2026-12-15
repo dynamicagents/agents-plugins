@@ -6,7 +6,7 @@
  *   npm run probe:codex                   the registry's `latest`
  *   npm run probe:codex -- <version>      a version, or any dist-tag
  *   npm run probe:codex -- --record       and make it the verified one
- *   npm run probe:codex -- --live         ChatGPT itself, not a fake backend
+ *   npm run probe:codex -- --live         AI Gateway, not a fake Responses API
  *   npm run probe:codex -- --keep         keep the temporary directory
  *
  * It stands in for the sandbox. Codex is installed into a temporary directory
@@ -15,9 +15,10 @@
  * Definition rendered into the session's home. The prelude and memory come
  * from a stand-in for the session host. Codex's traffic goes to the
  * placeholder hosts over plain HTTP, through a local proxy standing in for the
- * platform's interception: ChatGPT's backend through the real `sandboxEgress`
- * and `codexEgress`, on to a fake backend or with `--live` to ChatGPT on the
- * sign-in in `CODEX_AUTH_FILE` (an `auth.json` that `codex login` wrote); and
+ * platform's interception: the model's through the real `sandboxEgress` and
+ * `codexEgress` to an `AI` binding, which is a fake Responses API, or with
+ * `--live` AI Gateway's REST endpoint for the gateway `AI_GATEWAY` (default
+ * `default`) on `CLOUDFLARE_ACCOUNT_ID`, authorized by `AI_GATEWAY_TOKEN`; and
  * the session's own tools to a minimal MCP server.
  *
  * Offline, one session runs: a plain run; an input steered in while a tool
@@ -139,8 +140,6 @@ const SKILL = "probe-skill";
 const UNKNOWN_THREAD = randomUUID();
 /** Carries a request's index through the gateway; removed before upstream. */
 const PROBE_ID = "x-codex-probe-id";
-/** The headers the egress swaps the account's credential into. */
-const CREDENTIAL_HEADERS = new Set(["authorization", "chatgpt-account-id"]);
 /** What Codex says on stderr of a configuration key it does not know. */
 const IGNORED_KEY = /unrecognized configuration|is ignoring/i;
 /** The app-server's line for an agent the root started. */
@@ -152,8 +151,6 @@ const AGENT_ITEMS = new Set(["subAgentActivity", "collabAgentToolCall"]);
  * against one taken on another.
  */
 const VOLATILE_HEADERS = new Set([
-  // The placeholder sign-in, whose token carries its own expiry.
-  "authorization",
   "content-length",
   "host",
   "session-id",
@@ -180,21 +177,34 @@ if (record && live) {
     "--record takes an offline run: a live run's traffic depends on the account."
   );
 }
-const signIn = live
-  ? readSignIn(process.env.CODEX_AUTH_FILE)
-  : {
-      accessToken: `probe-at-${randomBytes(12).toString("hex")}`,
-      accountId: `probe-acct-${randomBytes(6).toString("hex")}`
-    };
+/** What `--live` reaches AI Gateway with. Read once, and never printed. */
+const gatewayLive = live
+  ? {
+      account: process.env.CLOUDFLARE_ACCOUNT_ID,
+      gateway: process.env.AI_GATEWAY ?? "default",
+      token: process.env.AI_GATEWAY_TOKEN
+    }
+  : undefined;
+if (gatewayLive && (!gatewayLive.account || !gatewayLive.token))
+  fail(
+    "--live needs CLOUDFLARE_ACCOUNT_ID and AI_GATEWAY_TOKEN in the environment."
+  );
+/** The sandbox the probe's routes name, which the gateway's metadata carries. */
+const SANDBOX_NAME = "PROBE_SANDBOX/probe";
+/** What `forwardToGateway` calls through the `AI` binding. */
+const GATEWAY_PREFIX =
+  "https://workers-binding.ai/ai-gateway/gateways/default/openai/";
 
 /**
- * The egress holds the sign-in and nothing else here does. Codex inherits
+ * The gateway pays and nothing here holds a key. Codex inherits
  * this process's environment, as it inherits the daemon's in a container, so
  * whatever would let it reach OpenAI another way goes, and so does what would
  * let it past the proxy.
  */
 for (const name of [
-  "CODEX_AUTH_FILE",
+  "CLOUDFLARE_ACCOUNT_ID",
+  "AI_GATEWAY",
+  "AI_GATEWAY_TOKEN",
   "CODEX_HOME",
   "CODEX_API_KEY",
   "OPENAI_API_KEY",
@@ -242,10 +252,8 @@ const { readSessionEvent } = await dist("sandbox/session/wire.js");
 const { codexDriver, CODEX_COMPACT_PROMPT } = await dist(
   "codex/daemon/index.js"
 );
-const { codexEgress, CHATGPT_HOST } = await dist("codex/egress.js");
-const { ACCOUNT_PLACEHOLDER, OPENAI_PLACEHOLDER_HOST } = await dist(
-  "codex/placeholder.js"
-);
+const { codexEgress } = await dist("codex/egress.js");
+const { OPENAI_PLACEHOLDER_HOST } = await dist("codex/placeholder.js");
 const { itemCompletedCard, itemStartedCard } = await dist("codex/cards.js");
 const { VERIFIED_CODEX_VERSION } = await dist("codex/verified.js");
 
@@ -258,7 +266,7 @@ if (!spec && !record && !live && version === VERIFIED_CODEX_VERSION) {
 }
 console.log(
   `Probing ${PACKAGE}@${version} (verified: ${VERIFIED_CODEX_VERSION}, ` +
-    `upstream: ${live ? "ChatGPT" : "a fake ChatGPT backend"}).`
+    `upstream: ${live ? "AI Gateway" : "a fake Responses API"}).`
 );
 
 const tmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "codex-probe-")));
@@ -276,7 +284,7 @@ mkdirSync(scratch);
 const checks = [];
 const check = (name, ok, detail) => checks.push({ name, ok, detail });
 
-/** Every request Codex sent ChatGPT's placeholder host, in order. */
+/** Every request Codex sent the model's placeholder host, in order. */
 const requests = [];
 /** Every request outside the hosts the probe stands in for. */
 const refused = [];
@@ -336,25 +344,53 @@ try {
   for (const name of Object.keys(process.env)) delete process.env[name];
   Object.assign(process.env, { PATH, TMPDIR: scratch });
 
-  const realFetch = globalThis.fetch;
-  // The egress's upstream is the global `fetch`, as it is in a Worker.
-  // Codex's requests overlap, so each carries its index through the egress.
-  globalThis.fetch = async (input, init) => {
-    // The egress forwards the body as the stream it arrived as, which a Worker
-    // sends as it is and Node sends only when told it is half-duplex.
-    const request = new Request(input, { ...init, duplex: "half" });
-    const id = Number(request.headers.get(PROBE_ID));
-    request.headers.delete(PROBE_ID);
-    requests[id].upstream = Object.fromEntries(request.headers);
-    requests[id].forwarded = new URL(request.url).host;
-    if (live) return realFetch(request);
-    return fake(request, requests[id]);
+  // The `AI` binding the rule forwards through, as a Worker's would. Codex's
+  // requests overlap, so each carries its index through the egress.
+  const ai = {
+    async fetch(url, init) {
+      // The egress forwards the body as the stream it arrived as, which a
+      // Worker sends as it is and Node sends only when told it is half-duplex.
+      const request = new Request(url, { ...init, duplex: "half" });
+      const id = Number(request.headers.get(PROBE_ID));
+      request.headers.delete(PROBE_ID);
+      requests[id].gateway = request.url;
+      requests[id].upstream = Object.fromEntries(request.headers);
+      const endpoint = request.url.startsWith(GATEWAY_PREFIX)
+        ? request.url.slice(GATEWAY_PREFIX.length)
+        : undefined;
+      if (endpoint === undefined)
+        return new Response(`not the gateway's openai path: ${url}`, {
+          status: 400
+        });
+      if (gatewayLive) {
+        const headers = new Headers(request.headers);
+        headers.set("cf-aig-authorization", `Bearer ${gatewayLive.token}`);
+        // The REST URL's `openai` base is `api.openai.com/v1`, so its path
+        // drops the `v1/` the binding's native route takes whole.
+        return fetch(
+          `https://gateway.ai.cloudflare.com/v1/${gatewayLive.account}/${gatewayLive.gateway}/openai/${endpoint.replace(/^v1\//, "")}`,
+          {
+            method: request.method,
+            headers,
+            body: request.body,
+            duplex: "half"
+          }
+        );
+      }
+      return fake(
+        new Request(`https://api.openai.com/${endpoint}`, request),
+        requests[id]
+      );
+    }
   };
 
-  const rule = codexEgress({ label: "probe", credential: async () => signIn });
-  const plan = egressPlan([rule], "PROBE_SANDBOX/probe");
+  const rule = codexEgress();
+  const plan = egressPlan([rule], SANDBOX_NAME);
+  // The rule's environment is the daemon's in a container, which every turn
+  // inherits.
+  Object.assign(process.env, plan.env);
   const egress = (request) =>
-    sandboxEgress(request, [...plan.http, ...plan.https], {}, [rule]);
+    sandboxEgress(request, [...plan.http, ...plan.https], { AI: ai }, [rule]);
 
   const proxy = await listen(egress);
   const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
@@ -782,26 +818,27 @@ try {
   // egress refused never reaches upstream, and would otherwise go unseen.
   const forwarded = requests.filter((r) => r.upstream);
   check(
-    "the model calls reached ChatGPT with the sign-in, and nothing else of the backend did",
+    "the model calls reached AI Gateway at OpenAI's path, and nothing else did",
     forwarded.length > 0 &&
       forwarded.every(
         (r) =>
-          r.forwarded === CHATGPT_HOST &&
-          r.upstream.authorization === `Bearer ${signIn.accessToken}` &&
-          r.upstream["chatgpt-account-id"] === signIn.accountId &&
-          /^\/backend-api\/codex\/(responses|models)$/.test(
-            r.path.split("?")[0]
-          )
+          r.gateway === `${GATEWAY_PREFIX}${r.path.slice(1)}` &&
+          r.path.split("?")[0] === "/v1/responses"
       ),
     `${forwarded.length} of ${requests.length} forwarded`
   );
   check(
-    "no request left with a placeholder",
+    "no request left with a key",
+    forwarded.every(
+      (r) => !("authorization" in r.upstream) && !("x-api-key" in r.upstream)
+    )
+  );
+  check(
+    "each forwarded request names its session to the gateway",
     forwarded.every(
       (r) =>
-        !Object.values(r.upstream).some((v) =>
-          v.includes(ACCOUNT_PLACEHOLDER)
-        ) && !/placeholder/.test(r.upstream.authorization ?? "")
+        r.upstream["cf-aig-metadata"] ===
+        JSON.stringify({ sandbox: SANDBOX_NAME })
     )
   );
   const stderr = spawns.map((s) => s.exit?.stderr ?? "").join("\n");
@@ -865,21 +902,7 @@ try {
   late.release.resolve();
   for (const spawned of spawns) spawned.handle?.kill(true);
   if (keep) {
-    // Upstream of the egress, a request carries the account's credential.
-    const kept = requests.map((r) =>
-      r.upstream
-        ? {
-            ...r,
-            upstream: Object.fromEntries(
-              Object.entries(r.upstream).map(([name, value]) => [
-                name,
-                CREDENTIAL_HEADERS.has(name) ? "[redacted]" : value
-              ])
-            )
-          }
-        : r
-    );
-    writeFileSync(path.join(tmp, "requests.json"), JSON.stringify(kept));
+    writeFileSync(path.join(tmp, "requests.json"), JSON.stringify(requests));
     writeFileSync(
       path.join(tmp, "spawns.json"),
       JSON.stringify(
@@ -1156,7 +1179,7 @@ function requestsOf(turn) {
 }
 
 function isResponses(request) {
-  return request.path.split("?")[0].startsWith("/backend-api/codex/responses");
+  return request.path.split("?")[0] === "/v1/responses";
 }
 
 /** Whether a call carries a tool's output: the answer to the fake's last call. */
@@ -1319,22 +1342,9 @@ function install(target) {
 }
 
 /**
- * The sign-in `codex login` wrote. Read here, and only here: the probe never
- * prints it, and Codex never sees it.
- */
-function readSignIn(file) {
-  if (!file)
-    fail("--live needs CODEX_AUTH_FILE, the auth.json `codex login` wrote.");
-  const tokens = JSON.parse(readFileSync(file, "utf8")).tokens ?? {};
-  if (!tokens.access_token || !tokens.account_id)
-    fail(`${file} holds no ChatGPT sign-in.`);
-  return { accessToken: tokens.access_token, accountId: tokens.account_id };
-}
-
-/**
  * The platform's interception, as a proxy. Codex sends the placeholder hosts'
- * requests here in absolute form, plain HTTP as in the container: ChatGPT's to
- * the egress, the session's tools to {@link tools}. Anything else, a `CONNECT`
+ * requests here in absolute form, plain HTTP as in the container: the model's
+ * to the egress, the session's tools to {@link tools}. Anything else, a `CONNECT`
  * included, is refused and named in the report, so the probe never reaches a
  * host it does not know about.
  */
@@ -1496,7 +1506,7 @@ function tools(method, body) {
   });
 }
 
-// --- the fake ChatGPT backend --------------------------------------------------
+// --- the fake Responses API ------------------------------------------------------
 
 /**
  * Just enough of the backend for the probe's turns, and a 404 naming the
@@ -1506,8 +1516,7 @@ function tools(method, body) {
  */
 async function fake(request, entry) {
   const url = request.url ? new URL(request.url).pathname : "";
-  if (url === "/backend-api/codex/models") return Response.json({ models: [] });
-  if (url === "/backend-api/codex/responses" && request.method === "POST") {
+  if (url === "/v1/responses" && request.method === "POST") {
     if (isConsolidation(entry))
       return answer(
         outputs(entry)
