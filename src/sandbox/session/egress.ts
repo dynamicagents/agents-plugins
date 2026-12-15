@@ -28,6 +28,8 @@ export interface SessionToolServer {
       agent: HarnessAddress;
       contextId: string;
       readFile?: (path: string, maxBytes: number) => Promise<SessionFileRead>;
+      /** The session sandbox's stub, which a deployment's own tools reach the container through. */
+      sessionObject?: unknown;
     }
   ): Promise<Response>;
 }
@@ -79,7 +81,8 @@ async function serve(
       return new Response("this session has run nothing yet", { status: 403 });
     return toolServer.fetch(call.request, call.env, {
       ...scope,
-      readFile: (path, maxBytes) => session.readSessionFile(path, maxBytes)
+      readFile: (path, maxBytes) => session.readSessionFile(path, maxBytes),
+      sessionObject: session
     });
   }
   return new Response(`nothing is served at ${pathname}`, { status: 404 });

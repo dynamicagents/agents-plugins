@@ -1,6 +1,6 @@
 /**
  * `@dynamicagents/agents-plugins/codex`: a core harness that runs OpenAI's
- * Codex CLI, signed in to ChatGPT.
+ * Codex CLI.
  *
  * ## What it contributes
  *
@@ -11,19 +11,19 @@
  * `harness()` returns. The image's daemon runs
  * `@dynamicagents/agents-plugins/codex/daemon`'s driver.
  *
- * ## The sign-in never enters the container
+ * ## No credential enters the container
  *
- * Codex is given a placeholder ChatGPT sign-in and a placeholder host. The
- * sandbox's egress rule, {@link codexEgress}, swaps in the real access token
- * and account id on the Worker side, from a lookup the deployment passes.
+ * Codex's model provider is a placeholder host, with no key. The sandbox's
+ * egress rule, {@link codexEgress}, sends its model calls to AI Gateway
+ * through the Worker's `AI` binding, and the gateway pays for them.
  *
  * ## Requires
  *
- * A ChatGPT sign-in and a `/sandbox` image with the CLI installed at
+ * An `AI` binding, and a `/sandbox` image with the CLI installed at
  * {@link VERIFIED_CODEX_VERSION}. See the README.
  */
 export { CodexSession, codexHarness } from "./session.js";
-export { CHATGPT_HOST, codexEgress } from "./egress.js";
-export type { CodexCredential, CodexEgressOptions } from "./egress.js";
-export { ACCOUNT_PLACEHOLDER, OPENAI_PLACEHOLDER_HOST } from "./placeholder.js";
+export { codexEgress } from "./egress.js";
+export type { CodexEgressOptions } from "./egress.js";
+export { OPENAI_PLACEHOLDER_HOST } from "./placeholder.js";
 export { VERIFIED_CODEX_VERSION } from "./verified.js";

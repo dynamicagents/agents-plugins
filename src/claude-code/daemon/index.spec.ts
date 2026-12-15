@@ -2,10 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { RunPrelude } from "../../sandbox/session/wire.js";
 import { MemoryFs } from "../../../test/sandbox/fake-cli.js";
 import { TEST_DEFINITION } from "../../../test/sandbox/definition.js";
-import {
-  ANTHROPIC_PLACEHOLDER_HOST,
-  CREDENTIAL_PLACEHOLDER
-} from "../placeholder.js";
 import { claudeCodeDriver } from "./index.js";
 
 /**
@@ -70,23 +66,33 @@ describe("the launch", () => {
     expect(argv).not.toContain("--model");
   });
 
-  it("gives the CLI placeholders only, and no env can swap in a credential", () => {
+  it("leaves where the model is and what the CLI signs in with to the egress rule", () => {
     const { env } = claudeCodeDriver({
-      env: {
-        ANTHROPIC_BASE_URL: "https://api.anthropic.com",
-        CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-real",
-        EXTRA: "1"
-      },
+      env: { EXTRA: "1" },
       author: { name: "Ada", email: "ada@example.com" }
     }).command({ home: HOME, prelude: prelude() });
     expect(env).toMatchObject({
-      ANTHROPIC_BASE_URL: `http://${ANTHROPIC_PLACEHOLDER_HOST}`,
-      CLAUDE_CODE_OAUTH_TOKEN: CREDENTIAL_PLACEHOLDER,
       DISABLE_AUTOUPDATER: "1",
       EXTRA: "1",
       GIT_AUTHOR_NAME: "Ada",
       GIT_COMMITTER_EMAIL: "ada@example.com"
     });
+    expect(
+      Object.keys(env).filter(
+        (key) => key.startsWith("ANTHROPIC_") || key.includes("TOKEN")
+      )
+    ).toEqual([]);
+  });
+
+  it.each([
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN"
+  ])("refuses %s through env, which only the egress rule sets", (key) => {
+    expect(() => claudeCodeDriver({ env: { [key]: "sk-ant-real" } })).toThrow(
+      new RegExp(`${key} cannot be set`)
+    );
   });
 
   it("refuses to move the conversations out of what the sandbox keeps", () => {

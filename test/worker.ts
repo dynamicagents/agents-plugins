@@ -185,8 +185,8 @@ const GITHUB_RULE = githubSandboxEgress({
 
 /**
  * Core's tool server as a session's egress hands it the scope: answers with
- * the scope it was given, or with a file read through it (`?read=<path>`, at
- * most 64 bytes).
+ * the scope it was given, the session object's own context read through it,
+ * or with a file read through it (`?read=<path>`, at most 64 bytes).
  */
 const TEST_TOOLS: SessionToolServer = {
   async fetch(request, _env, scope) {
@@ -199,10 +199,13 @@ const TEST_TOOLS: SessionToolServer = {
           : file
       );
     }
+    const sessionObject = scope.sessionObject as
+      { toolScope(): Promise<{ contextId: string } | null> } | undefined;
     return Response.json({
       agent: scope.agent,
       contextId: scope.contextId,
-      files: scope.readFile !== undefined
+      files: scope.readFile !== undefined,
+      sessionObject: (await sessionObject?.toolScope())?.contextId ?? null
     });
   }
 };
@@ -275,8 +278,7 @@ export class TestIdentity extends Agent<Cloudflare.Env> {
     return {
       version: state.version,
       ...(known === state.version ? {} : { definition: state.definition }),
-      memory: state.memory,
-      auth: "subscription"
+      memory: state.memory
     };
   }
 

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
  * Does a Claude Code version work with this package's session driver, egress
- * gateway and stream parser? The check a version bump needs, run without a
+ * rule and stream parser? The check a version bump needs, run without a
  * container.
  *
  *   npm run probe:claude-code                   the registry's `latest`
  *   npm run probe:claude-code -- <version>      a version, or any dist-tag
  *   npm run probe:claude-code -- --record       and make it the verified one
- *   npm run probe:claude-code -- --live         the real API, not a fake one
+ *   npm run probe:claude-code -- --live         AI Gateway, not a fake Anthropic
  *   npm run probe:claude-code -- --keep         keep the temporary directory
  *
  * It stands in for the sandbox. The CLI is installed into a temporary
@@ -17,8 +17,9 @@
  * from a stand-in for the session host. The CLI's traffic goes to the
  * placeholder hosts over plain HTTP, through a local proxy standing in for the
  * platform's interception: Anthropic's through the real `sandboxEgress` and
- * `claudeCodeEgress`, leasing from a `credentialHost` pool, on to a fake
- * Anthropic or with `--live` to the real API on `CLAUDE_CODE_OAUTH_TOKEN`; and
+ * `claudeCodeEgress` to an `AI` binding, which is a fake Anthropic, or with
+ * `--live` AI Gateway's REST endpoint for the gateway `AI_GATEWAY` (default
+ * `default`) on `CLOUDFLARE_ACCOUNT_ID`, authorized by `AI_GATEWAY_TOKEN`; and
  * the session's own tools to a minimal MCP server.
  *
  * Offline, one session runs: a plain run; an input steered in while a tool
@@ -37,13 +38,13 @@
  *
  * What this cannot see is the container itself: the agent user, the
  * platform's interception of the placeholder hosts, the daemon's own `fetch`
- * to the session host, a real 429's rotation. AGENTS.md's "Updating Claude
+ * to the session host, the `AI` binding itself. AGENTS.md's "Updating Claude
  * Code" says what covers those.
  *
  * Needs `npm` on the PATH, and reads `dist/`, so the npm script builds first.
  */
 import { execFileSync } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -145,15 +146,27 @@ if (record && live) {
     "--record takes an offline run: a live run's traffic depends on the account."
   );
 }
-const credential = live
-  ? process.env.CLAUDE_CODE_OAUTH_TOKEN
-  : `sk-ant-oat01-probe-${randomBytes(12).toString("hex")}`;
-if (!credential)
-  fail("--live needs CLAUDE_CODE_OAUTH_TOKEN in the environment.");
+/** What `--live` reaches AI Gateway with. Read once, and never printed. */
+const gatewayLive = live
+  ? {
+      account: process.env.CLOUDFLARE_ACCOUNT_ID,
+      gateway: process.env.AI_GATEWAY ?? "default",
+      token: process.env.AI_GATEWAY_TOKEN
+    }
+  : undefined;
+if (gatewayLive && (!gatewayLive.account || !gatewayLive.token))
+  fail(
+    "--live needs CLOUDFLARE_ACCOUNT_ID and AI_GATEWAY_TOKEN in the environment."
+  );
+/** The sandbox the probe's routes name, which the gateway's metadata carries. */
+const SANDBOX_NAME = "PROBE_SANDBOX/probe";
+/** What `forwardToGateway` calls through the `AI` binding. */
+const GATEWAY_PREFIX =
+  "https://workers-binding.ai/ai-gateway/gateways/default/anthropic/";
 
 /**
- * The egress holds the credential and nothing else here does. The CLI inherits
- * this process's environment, as it inherits the daemon's in a container, so
+ * The gateway pays and nothing here holds a key. The CLI inherits this
+ * process's environment, as it inherits the daemon's in a container, so
  * whatever would let it reach Anthropic another way goes, and so does what
  * would let it past the proxy.
  */
@@ -161,6 +174,10 @@ for (const name of [
   "CLAUDE_CODE_OAUTH_TOKEN",
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "CLOUDFLARE_ACCOUNT_ID",
+  "AI_GATEWAY",
+  "AI_GATEWAY_TOKEN",
   "CLAUDE_CONFIG_DIR",
   "NO_PROXY",
   "no_proxy"
@@ -203,10 +220,8 @@ const { nodeSessionFs, nodeSessionSpawn } = await dist(
 );
 const { readSessionEvent } = await dist("sandbox/session/wire.js");
 const { claudeCodeDriver } = await dist("claude-code/daemon/index.js");
-const { claudeCodeEgress, credentialHost } = await dist(
-  "claude-code/egress.js"
-);
-const { ANTHROPIC_PLACEHOLDER_HOST, CREDENTIAL_PLACEHOLDER } = await dist(
+const { claudeCodeEgress } = await dist("claude-code/egress.js");
+const { ANTHROPIC_PLACEHOLDER_HOST, API_KEY_PLACEHOLDER } = await dist(
   "claude-code/placeholder.js"
 );
 const { parseStream } = await dist("claude-code/events.js");
@@ -221,7 +236,7 @@ if (!spec && !record && !live && version === VERIFIED_CLAUDE_CODE_VERSION) {
 }
 console.log(
   `Probing ${PACKAGE}@${version} (verified: ${VERIFIED_CLAUDE_CODE_VERSION}, ` +
-    `upstream: ${live ? "the real API" : "a fake Anthropic"}).`
+    `upstream: ${live ? "AI Gateway" : "a fake Anthropic"}).`
 );
 
 const tmp = realpathSync(
@@ -276,45 +291,53 @@ try {
   // in a container, so it gets what a container's has and nothing of this
   // machine's: an editor's variables change what the CLI sends. The driver's
   // command names `claude`, as the image's PATH resolves it.
+  const rule = claudeCodeEgress();
+  const plan = egressPlan([rule], SANDBOX_NAME);
   const PATH = `${path.dirname(bin)}${path.delimiter}${process.env.PATH}`;
   for (const name of Object.keys(process.env)) delete process.env[name];
-  Object.assign(process.env, { PATH, TMPDIR: tmp });
+  // The rule's environment is the daemon's in a container, which every turn
+  // inherits: where the model is, and the placeholder key.
+  Object.assign(process.env, { PATH, TMPDIR: tmp, ...plan.env });
 
-  const realFetch = globalThis.fetch;
-  // The egress's upstream is the global `fetch`, as it is in a Worker. The
-  // CLI's requests overlap, so each carries its index through the egress.
-  globalThis.fetch = async (input, init) => {
-    // The egress forwards the body as the stream it arrived as, which a Worker
-    // sends as it is and Node sends only when told it is half-duplex.
-    const request = new Request(input, { ...init, duplex: "half" });
-    const id = Number(request.headers.get(PROBE_ID));
-    request.headers.delete(PROBE_ID);
-    requests[id].upstream = Object.fromEntries(request.headers);
-    if (live) return realFetch(request);
-    const answer = await fake(request, requests[id]);
-    if (answer.status === 404) unanswered.push(pathOf(request.url));
-    return answer;
+  // The `AI` binding the rule forwards through, as a Worker's would. The CLI's
+  // requests overlap, so each carries its index through the egress.
+  const ai = {
+    async fetch(url, init) {
+      // The egress forwards the body as the stream it arrived as, which a
+      // Worker sends as it is and Node sends only when told it is half-duplex.
+      const request = new Request(url, { ...init, duplex: "half" });
+      const id = Number(request.headers.get(PROBE_ID));
+      request.headers.delete(PROBE_ID);
+      requests[id].gateway = request.url;
+      requests[id].upstream = Object.fromEntries(request.headers);
+      const endpoint = request.url.startsWith(GATEWAY_PREFIX)
+        ? request.url.slice(GATEWAY_PREFIX.length)
+        : undefined;
+      if (endpoint === undefined)
+        return new Response(`not the gateway's anthropic path: ${url}`, {
+          status: 400
+        });
+      if (gatewayLive) {
+        const headers = new Headers(request.headers);
+        headers.set("cf-aig-authorization", `Bearer ${gatewayLive.token}`);
+        return fetch(
+          `https://gateway.ai.cloudflare.com/v1/${gatewayLive.account}/${gatewayLive.gateway}/anthropic/${endpoint}`,
+          {
+            method: request.method,
+            headers,
+            body: request.body,
+            duplex: "half"
+          }
+        );
+      }
+      const upstream = new Request(`https://${HOST}/${endpoint}`, request);
+      const answer = await fake(upstream, requests[id]);
+      if (answer.status === 404) unanswered.push(pathOf(upstream.url));
+      return answer;
+    }
   };
-
-  // The pool a sandbox holds, reached as the egress reaches it: by the name on
-  // the route, through the binding it names.
-  const stored = new Map();
-  const pool = credentialHost({
-    storage: {
-      get: async (key) => stored.get(key),
-      put: async (key, value) => void stored.set(key, value)
-    },
-    credentials: () => [credential]
-  });
-  const rule = claudeCodeEgress({ label: "probe" });
-  const plan = egressPlan([rule], "PROBE_SANDBOX/probe");
   const egress = (request) =>
-    sandboxEgress(
-      request,
-      [...plan.http, ...plan.https],
-      { PROBE_SANDBOX: { getByName: () => pool } },
-      [rule]
-    );
+    sandboxEgress(request, [...plan.http, ...plan.https], { AI: ai }, [rule]);
 
   const proxy = await listen(egress);
   const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
@@ -544,23 +567,45 @@ try {
 
   // Every intercepted request, not the ones that got through: a request the
   // egress refused never reaches upstream, and would otherwise go unseen.
+  const modelRequests = requests.filter((r) =>
+    r.path.startsWith("/v1/messages")
+  );
+  const notForwarded = requests.filter((r) => !r.gateway);
+  if (notForwarded.length > 0)
+    console.log(
+      `  not forwarded, and the CLI carried on: ${[
+        ...new Set(
+          notForwarded.map((r) => `${r.method} ${r.path.split("?")[0]}`)
+        )
+      ].join(", ")}`
+    );
   check(
-    "every request reached Anthropic with the real credential",
-    requests.length > 0 &&
-      requests.every(
-        (r) => r.upstream?.authorization === `Bearer ${credential}`
+    "every model call reached AI Gateway at Anthropic's path",
+    modelRequests.length > 0 &&
+      modelRequests.every(
+        (r) => r.gateway === `${GATEWAY_PREFIX}${r.path.slice(1)}`
       ),
-    `${requests.filter((r) => r.upstream).length} of ${requests.length} forwarded`
+    `${requests.filter((r) => r.gateway).length} of ${requests.length} forwarded`
   );
   check(
-    "no request left with the placeholder or an x-api-key",
+    "no request left with a key: neither the placeholder, an x-api-key nor an authorization",
     requests.every(
       (r) =>
-        r.upstream &&
-        !Object.values(r.upstream).some((v) =>
-          v.includes(CREDENTIAL_PLACEHOLDER)
+        !r.upstream ||
+        (!Object.values(r.upstream).some((v) =>
+          v.includes(API_KEY_PLACEHOLDER)
         ) &&
-        !("x-api-key" in r.upstream)
+          !("x-api-key" in r.upstream) &&
+          !("authorization" in r.upstream))
+    )
+  );
+  check(
+    "each forwarded request names its session to the gateway",
+    requests.every(
+      (r) =>
+        !r.upstream ||
+        r.upstream["cf-aig-metadata"] ===
+          JSON.stringify({ sandbox: SANDBOX_NAME })
     )
   );
 

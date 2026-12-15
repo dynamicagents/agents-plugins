@@ -1,8 +1,8 @@
 # `@dynamicagents/agents-plugins/codex`
 
-A core **harness** whose sessions are OpenAI's **Codex**, signed in to ChatGPT: one
-context, one [`/sandbox`](../sandbox/) container, one long-lived `codex app-server`
-that takes new input while it works.
+A core **harness** whose sessions are OpenAI's **Codex**: one context, one
+[`/sandbox`](../sandbox/) container, one long-lived `codex app-server` that takes new
+input while it works.
 
 ## The shape: a session sandbox per context
 
@@ -60,7 +60,7 @@ which a session never enters.
 ## The Definition, around every run
 
 Before a run the driver writes `config.toml` into `$CODEX_HOME`, the session's
-`.codex`: the provider at the placeholder host, `[mcp_servers.harness]` at the session
+`.codex`: the model's provider, `[mcp_servers.harness]` at the session
 host and each of the Definition's streamable HTTP servers, approved. An SSE server is
 left out with a log line, since Codex has no SSE client. The skills go under
 `$CODEX_HOME/skills`, beside Codex's own `.system` ones; Codex lists them by name and
@@ -96,22 +96,29 @@ and one with something new starts one. Consolidation runs beside the runs, at a
 process's start; what it writes goes back to the identity at the end of the run then
 open, or at the start of the next, before the identity's memory is rendered over it.
 
-## The sign-in never enters the container
+## No credential enters the container
 
-Codex holds a placeholder `auth.json` and calls ChatGPT's backend at
-`OPENAI_PLACEHOLDER_HOST` over plain HTTP. The sandbox intercepts that host into its
-egress entrypoint, where `codexEgress` sets the real access token and account id from
-a lookup the deployment passes, on its way to `chatgpt.com`.
+Codex's provider is the Responses API at `OPENAI_PLACEHOLDER_HOST`, over plain HTTP
+and with no key (`API_PROVIDER` in the driver). The sandbox intercepts that host into
+its egress entrypoint on the Worker side, where `codexEgress` forwards the call
+through the Worker's `AI` binding to AI Gateway, which authenticates it with Unified
+Billing or a key stored in the gateway. Each forwarded call carries `cf-aig-metadata`
+naming its sandbox.
 
-It forwards the model and the model list and nothing else. Codex also calls the
-backend for plugins, connectors, settings, usage and analytics, and carries on past
-the `404` each gets. A lookup that refuses is a `503`, never a `401`, which Codex
-would answer by refreshing a token it holds only a placeholder of.
+It forwards `v1/responses` and nothing else, which is all Codex asks a provider of
+its own for; any other path is answered `404` and never sent.
+
+**The rule and the provider are the seam.** A deployment whose model calls
+authenticate some other way lists its own rule for `OPENAI_PLACEHOLDER_HOST` in place
+of `codexEgress`, and passes the provider that rule expects to
+`codexDriver({ provider })`: its `[model_providers]` table, any top-level settings,
+and any files it needs under `CODEX_HOME`. The sandbox refuses two rules for one host.
 
 ## What a deployment provides
 
-A session class, its egress entrypoint, and a step agent whose harness is the
-sessions:
+An `AI` binding in `wrangler.jsonc`, which the model calls go through, and a
+gateway that can pay for them. Then a session class, its egress entrypoint, and a
+step agent whose harness is the sessions:
 
 ```ts
 import { WorkerEntrypoint } from "cloudflare:workers";
@@ -130,15 +137,7 @@ import {
 } from "@dynamicagents/agents-plugins/sandbox";
 
 const RULES = [
-  codexEgress({
-    credential: async ({ env }) =>
-      env.CHATGPT_ACCESS_TOKEN && env.CHATGPT_ACCOUNT_ID
-        ? {
-            accessToken: String(env.CHATGPT_ACCESS_TOKEN),
-            accountId: String(env.CHATGPT_ACCOUNT_ID)
-          }
-        : { refused: "no ChatGPT sign-in is configured" }
-  }),
+  codexEgress(),
   sessionEgress({ toolServer: createToolServer() })
 ];
 
@@ -177,7 +176,8 @@ class Coder extends StepAgent<Env> {
 }
 ```
 
-And an image whose daemon runs the driver, from
+`codexEgress({ gateway })` names the gateway; it is `"default"` when omitted, as it
+is for core's own models. And an image whose daemon runs the driver, from
 `@dynamicagents/agents-plugins/codex/daemon`, with `@openai/codex` installed at
 `VERIFIED_CODEX_VERSION`:
 
@@ -186,9 +186,12 @@ And an image whose daemon runs the driver, from
 serveSandboxDaemon({ driver: codexDriver({ id: "codex", effort: "high" }) });
 ```
 
-The lookup is read on every request, so one that refreshes or rotates a sign-in is
-seen at once. A deployment's `env` for the driver cannot set `CODEX_HOME`: the daemon
-mirrors only the conversations and the memory baseline under the session's own.
+A deployment's `env` for the driver cannot set `CODEX_HOME`: the daemon mirrors only
+the conversations and the memory baseline under the session's own.
+
+**Codex's plugins are off.** With them on it syncs a marketplace OpenAI curates, from
+ChatGPT's backend and GitHub, and offers what it installs; what the model is offered
+beyond Codex's own tools is the Definition's.
 
 ## How a session survives
 

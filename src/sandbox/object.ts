@@ -223,7 +223,8 @@ export abstract class SandboxObjectBase<
      * instance and reaches the container without starting the harness's
      * lifecycle leaves it with no inactivity timeout — `onStart` is what re-arms
      * it — and it stops within seconds of the object going quiet (observed). An
-     * egress lease or a pool read wakes the object exactly like that.
+     * egress rule reaching it through `call.sandbox()` wakes the object exactly
+     * like that.
      */
     this.#started = ctx.blockConcurrencyWhile(async () => {
       this.#migrate();

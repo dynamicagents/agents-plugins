@@ -25,6 +25,11 @@ export {
 } from "./session/harness.js";
 export { sessionEgress, type SessionToolServer } from "./session/egress.js";
 export {
+  DEFAULT_GATEWAY,
+  forwardToGateway,
+  type GatewayRoute
+} from "./gateway.js";
+export {
   COMPACT_INPUT,
   COMPACT_OPERATION_PREFIX,
   CONTROL_SESSION,

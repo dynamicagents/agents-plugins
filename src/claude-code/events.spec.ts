@@ -886,7 +886,7 @@ describe("rate_limit_event", () => {
     ]);
     expect(() => toProgress(parsed.events, 0)).not.toThrow();
     expect(toProgress(parsed.events, 0)[0]!.text).toBe(
-      'the subscription limit reports "rejected"'
+      'the rate limit reports "rejected"'
     );
   });
 

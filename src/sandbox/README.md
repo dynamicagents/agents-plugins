@@ -127,7 +127,7 @@ it, as a `SandboxEgressRule`:
 - `http`: placeholder hosts, intercepted over plain HTTP, so nothing in the container terminates TLS;
 - `https`: real hosts, for a client that cannot be pointed elsewhere or whose URLs other tools read back (git's remotes), with the runtime's CA trusted;
 - `env`: the placeholders and base URLs its processes need, given to every `exec` and to the CLI;
-- `handle`: on the Worker side, swaps the placeholder for the real credential and forwards.
+- `handle`: on the Worker side, forwards the request, with the placeholder dropped or swapped for what the upstream authenticates with.
 
 `/sandbox` names no host. A consumer lists a class's rules once, and both the class's config and
 its egress entrypoint read that list:
@@ -154,8 +154,9 @@ export class CodingEgress extends WorkerEntrypoint<
 
 A host two rules declare, or an `env` key two rules set, fails the sandbox's construction. An
 intercepted request runs in the entrypoint, a stateless Worker invocation, so the sandbox object is
-not on its path. A handler that keeps state in the sandbox — a credential pool — reaches it with
-`call.sandbox()`, by the name it was reached by and the binding `egress.self` names.
+not on its path. A handler that keeps state in the sandbox reaches it with `call.sandbox()`, by the
+name it was reached by and the binding `egress.self` names; `call.sandboxName` is that name, as
+`<binding>/<name>`.
 
 ## The image
 

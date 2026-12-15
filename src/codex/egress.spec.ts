@@ -1,106 +1,78 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
+import capture from "../../test/fixtures/codex-probe-capture.json";
 import { egressPlan, sandboxEgress } from "../sandbox/egress.js";
-import { codexEgress, type CodexEgressOptions } from "./egress.js";
-import { ACCOUNT_PLACEHOLDER, OPENAI_PLACEHOLDER_HOST } from "./placeholder.js";
+import { codexEgress } from "./egress.js";
+import { OPENAI_PLACEHOLDER_HOST } from "./placeholder.js";
 
-/** The ChatGPT sign-in on the Worker side of a sandbox. */
+/**
+ * Codex's model calls on the Worker side of a sandbox: through the routes a
+ * sandbox registers, to AI Gateway's OpenAI path.
+ */
 
 const SANDBOX = "CODING_SANDBOX/slot-1";
-const SIGN_IN = { accessToken: "at-real", accountId: "acct-real" };
 
-function upstream(): { calls: Request[] } {
-  const calls: Request[] = [];
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-    calls.push(new Request(input as RequestInfo, init));
-    return new Response("{}", { status: 200 });
-  });
-  return { calls };
+function send(path: string, method = "POST", options = {}) {
+  const calls: { url: string; headers: Headers }[] = [];
+  const AI = {
+    async fetch(url: string, init: RequestInit) {
+      calls.push({ url, headers: new Headers(init.headers) });
+      return new Response("{}");
+    }
+  };
+  const rule = codexEgress(options);
+  return {
+    calls,
+    response: sandboxEgress(
+      new Request(`http://${OPENAI_PLACEHOLDER_HOST}${path}`, {
+        method,
+        headers: {
+          authorization: "Bearer stray",
+          "x-codex-turn-metadata": "t"
+        },
+        ...(method === "POST" ? { body: '{"model":"m"}' } : {})
+      }),
+      egressPlan([rule], SANDBOX).http,
+      { AI },
+      [rule]
+    )
+  };
 }
-
-/** A request Codex makes, through the routes a sandbox registers. */
-function send(
-  credential: CodexEgressOptions["credential"],
-  path: string,
-  method = "POST"
-) {
-  const rule = codexEgress({ credential });
-  const { http } = egressPlan([rule], SANDBOX);
-  return sandboxEgress(
-    new Request(`http://${OPENAI_PLACEHOLDER_HOST}${path}`, {
-      method,
-      headers: {
-        authorization: "Bearer placeholder-jwt",
-        "chatgpt-account-id": ACCOUNT_PLACEHOLDER,
-        "proxy-authorization": "Basic x"
-      },
-      ...(method === "POST" ? { body: '{"model":"m"}' } : {})
-    }),
-    http,
-    {},
-    [rule]
-  );
-}
-
-afterEach(() => vi.restoreAllMocks());
 
 describe("codexEgress", () => {
-  it("sends a model call to ChatGPT with the sign-in in place of the placeholders", async () => {
-    const { calls } = upstream();
-    const looked: string[] = [];
-    const response = await send(async (call) => {
-      looked.push(call.target.href);
-      return SIGN_IN;
-    }, "/backend-api/codex/responses");
-    expect(response.status).toBe(200);
-    expect(looked).toEqual(["https://chatgpt.com/backend-api/codex/responses"]);
-    const [call] = calls;
-    expect(call!.url).toBe("https://chatgpt.com/backend-api/codex/responses");
-    expect(call!.headers.get("authorization")).toBe("Bearer at-real");
-    expect(call!.headers.get("chatgpt-account-id")).toBe("acct-real");
-    expect(call!.headers.get("proxy-authorization")).toBeNull();
-    expect(await call!.text()).toBe('{"model":"m"}');
+  it("intercepts Codex's placeholder host and gives it no environment: the provider carries no key", () => {
+    const rule = codexEgress();
+    expect(Object.keys(rule.http ?? {})).toEqual([OPENAI_PLACEHOLDER_HOST]);
+    expect(rule.env).toBeUndefined();
   });
 
-  it("forwards the model list", async () => {
-    const { calls } = upstream();
-    await send(async () => SIGN_IN, "/backend-api/codex/models", "GET");
-    expect(calls.map((call) => call.url)).toEqual([
-      "https://chatgpt.com/backend-api/codex/models"
-    ]);
-  });
-
-  it("forwards nothing else of the backend, and looks up no sign-in for it", async () => {
-    const { calls } = upstream();
-    const lookup = vi.fn(async () => SIGN_IN);
-    for (const path of [
-      "/backend-api/wham/apps",
-      "/backend-api/codex/analytics-events/events",
-      "/backend-api/codex/responses/compact/../../me"
-    ]) {
-      const response = await send(lookup, path);
-      expect(response.status).toBe(404);
-      expect(await response.json()).toMatchObject({
-        error: { code: "not_forwarded" }
-      });
-    }
-    expect(lookup).not.toHaveBeenCalled();
-    expect(calls).toEqual([]);
-  });
-
-  it("answers a 503 when the lookup refuses, so Codex does not refresh a token it does not hold", async () => {
-    const { calls } = upstream();
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    const response = await send(
-      async () => ({ refused: "no sign-in for this identity" }),
-      "/backend-api/codex/responses"
-    );
-    expect(response.status).toBe(503);
-    expect(await response.json()).toMatchObject({
-      error: {
-        code: "credential_unavailable",
-        message: expect.stringContaining("no sign-in for this identity")
-      }
+  it("sends a model call to the gateway's OpenAI path, with no credential, naming the session", async () => {
+    const { calls, response } = send("/v1/responses", "POST", {
+      gateway: "coding"
     });
-    expect(calls).toEqual([]);
+    expect((await response).status).toBe(200);
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://workers-binding.ai/ai-gateway/gateways/coding/openai/v1/responses"
+    ]);
+    expect(calls[0]!.headers.get("authorization")).toBeNull();
+    expect(calls[0]!.headers.get("x-codex-turn-metadata")).toBe("t");
+    expect(calls[0]!.headers.get("cf-aig-metadata")).toBe(
+      JSON.stringify({ sandbox: SANDBOX })
+    );
+  });
+
+  it("forwards every request the verified version makes", async () => {
+    for (const request of capture.requests) {
+      const { calls, response } = send(request.path, request.method);
+      expect((await response).status, request.path).toBe(200);
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it("forwards nothing else, the model list included", async () => {
+    for (const path of ["/v1/models", "/backend-api/codex/responses"]) {
+      const { calls, response } = send(path, "GET");
+      expect((await response).status).toBe(404);
+      expect(calls).toEqual([]);
+    }
   });
 });

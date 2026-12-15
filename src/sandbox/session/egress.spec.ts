@@ -33,7 +33,9 @@ describe("the session host", () => {
     expect(JSON.parse(answer.slice(4))).toEqual({
       agent: session.reportTo,
       contextId: session.contextId,
-      files: true
+      files: true,
+      // A deployment's own tools reach the session sandbox through it.
+      sessionObject: session.contextId
     });
   });
 

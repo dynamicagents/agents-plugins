@@ -299,7 +299,7 @@ export abstract class HarnessSessionObject<
    * now, as the daemon asks for them.
    */
   async runPrelude(): Promise<RunPrelude> {
-    const identity = await this.#identity();
+    const identity = await this.identity();
     await this.beforeRun();
     const held = this.ctx.storage.kv.get<{
       version: string;
@@ -330,7 +330,7 @@ export abstract class HarnessSessionObject<
 
   /** Memory the CLI wrote in a run, to the identity, under this session's name. */
   async commitMemory(writes: MemoryWrite[]): Promise<MemoryWriteResult[]> {
-    return (await this.#identity()).memoryCommit(this.#name(), writes);
+    return (await this.identity()).memoryCommit(this.#name(), writes);
   }
 
   // --- delivery ---------------------------------------------------------------
@@ -671,10 +671,16 @@ export abstract class HarnessSessionObject<
     return this.ctx.storage.kv.get<SessionScope>(SCOPE_KEY);
   }
 
-  async #identity(): Promise<HarnessIdentity> {
+  /**
+   * The identity this session reports to, as its stub. A subclass that calls
+   * RPCs of its deployment's own step agent names that class's shape as `I`.
+   */
+  protected async identity<
+    I extends HarnessIdentity = HarnessIdentity
+  >(): Promise<I> {
     const scope = this.#scope();
     if (!scope) throw new Error("this session has run nothing yet");
-    return reportToStub<HarnessIdentity>(this.env, scope.reportTo);
+    return reportToStub<I>(this.env, scope.reportTo);
   }
 
   #name(): string {

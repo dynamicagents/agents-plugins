@@ -198,7 +198,7 @@ new version, and the workspace's weekly dependency round runs it.
 npm run probe:claude-code                  # the registry's latest; stops if already verified
 npm run probe:claude-code -- <version>     # a version, or any dist-tag
 npm run probe:claude-code -- --record      # and make it the verified version
-npm run probe:claude-code -- --live        # the real API, on CLAUDE_CODE_OAUTH_TOKEN
+npm run probe:claude-code -- --live        # through AI Gateway to the real API
 npm run probe:claude-code -- --keep        # keep the temporary directory
 ```
 
@@ -210,8 +210,8 @@ home and read by the driver's own parser. A stand-in for the session host serves
 prelude, takes the memory writes and answers the session's tools. The CLI's traffic
 goes to the placeholder hosts over plain HTTP, through a local proxy standing in for
 the platform's interception, so every request to Anthropic goes through the real
-`sandboxEgress` and `claudeCodeEgress`, leasing from a `credentialHost` pool, and on
-to a fake Anthropic, or with `--live` to the real API.
+`sandboxEgress` and `claudeCodeEgress`, and on through a fake `AI` binding to a fake
+Anthropic, or with `--live` through AI Gateway to the real API.
 
 Offline, one session runs: a plain run; an input steered in while a tool runs; one
 sent while the answer streams; an abort with an input queued behind it; a new
@@ -243,13 +243,15 @@ requests are expected; `/v1/messages` is what the missing conversation must not 
 - a new container does not restore the conversation and resume it;
 - a resume of a conversation that is gone does not end the run saying why, or spends a
   model call doing it;
-- a request reaches Anthropic without the real credential, or with the placeholder or
-  an `x-api-key` still on it.
+- a model call does not reach the gateway at Anthropic's path;
+- a forwarded request still carries the placeholder, an `x-api-key` or an
+  `authorization`, or does not name its sandbox in `cf-aig-metadata`.
 
 **What changed is reported, not failed.** The run is compared with the verified
 version's capture: each endpoint's header values, with `anthropic-beta` split into its
 flags, endpoints added or gone, and each kind of line's fields. The report also lists
-what the fake answered with a 404 and any host outside Anthropic the proxy refused.
+what the fake answered with a 404, what the egress did not forward, and any host
+outside Anthropic the proxy refused.
 That is what a reviewer reads before taking the bump, so it goes in the PR.
 
 **The capture** is `test/fixtures/claude-code-probe-capture.json`: the verified
@@ -263,7 +265,12 @@ CLI we do not write sends and prints.
 
 **`--record`** writes the capture and `verified.ts` together, and a spec fails when
 their versions differ. It takes only a passing, offline run: a live run's traffic
-depends on the account it ran on.
+depends on the gateway it ran on.
+
+**`--live`** forwards to AI Gateway's REST endpoint for the gateway named by
+`AI_GATEWAY` (`default` when unset) on `CLOUDFLARE_ACCOUNT_ID`, authorized by
+`AI_GATEWAY_TOKEN`, so the gateway pays as it would in a deployment. The probe reads
+the token from the environment and never prints it.
 
 **A bump is:**
 
@@ -277,7 +284,8 @@ If the probe fails, the pin stays where it is and the round says which check fai
 
 **What it cannot see** is the container itself: the agent user, the platform's
 interception of the placeholder hosts, the daemon's own `fetch` to the session host,
-and rotating to another credential after a real `429`. A deployment's smoke test covers those after it ships.
+and the `AI` binding's own `fetch`. A deployment's smoke test covers those after it
+ships.
 
 It needs `npm` on the PATH, and no credential unless `--live`. It imports the package
 from `dist/`, so the npm script builds first.
@@ -295,14 +303,14 @@ moves only after `probe:codex` passes on the new version, in the weekly dependen
 npm run probe:codex                  # the registry's latest; stops if already verified
 npm run probe:codex -- <version>     # a version, or any dist-tag
 npm run probe:codex -- --record      # and make it the verified version
-npm run probe:codex -- --live        # ChatGPT itself, on the sign-in in CODEX_AUTH_FILE
+npm run probe:codex -- --live        # through AI Gateway to the real API
 npm run probe:codex -- --keep        # keep the temporary directory, its requests and lines
 ```
 
 **What it runs** is what `probe:claude-code` runs, with Codex: the real `sessionAdapter`,
-`codexDriver` and `codexEgress`, over a local proxy, to a fake ChatGPT backend, or with
-`--live` to ChatGPT on the sign-in in an `auth.json` that `codex login` wrote, which the
-probe reads and never prints.
+`codexDriver` and `codexEgress`, over a local proxy, through a fake `AI` binding to a
+fake Responses API, or with `--live` through AI Gateway to the real one, as
+`probe:claude-code`'s `--live` does.
 
 Offline, one session runs: a plain run; an input steered in while a tool runs; one sent
 while the answer streams; an abort with an input folded into the turn; a message Codex
@@ -333,8 +341,9 @@ conversation.
 - a new container does not resume the conversation, Codex does not consolidate memory it
   has not seen, or it consolidates memory it has;
 - a conversation Codex cannot resume is not started anew with a note;
-- a request reaches ChatGPT without the sign-in, with a placeholder, or on a path other
-  than the model and the model list;
+- a request is forwarded anywhere but the gateway's `v1/responses`, carries an
+  `authorization` or an `x-api-key`, or does not name its sandbox in
+  `cf-aig-metadata`;
 - Codex reports a configuration key the driver writes as unknown.
 
 **What changed is reported, not failed**, as for Claude Code: each endpoint's headers,
@@ -349,8 +358,9 @@ writes it; do not edit it by hand.
 **A bump is** the same four steps as Claude Code's, with `probe:codex`.
 
 **What it cannot see** is the container: the agent user, the platform's interception,
-how Codex sandboxes its own memory agent on Linux, and how ChatGPT answers what the
-egress forwards for a real account. `--live` covers the last, and spends that account.
+how Codex sandboxes its own memory agent on Linux, and the `AI` binding's own `fetch`.
+How the real API answers what the egress forwards is `--live`'s, and spends the
+gateway's credit.
 
 ---
 

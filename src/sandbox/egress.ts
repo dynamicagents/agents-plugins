@@ -49,6 +49,11 @@ export interface EgressCall {
   /** The Worker's `env`, where a credential is read at the moment it is used. */
   readonly env: Readonly<Record<string, unknown>>;
   /**
+   * `<binding>/<name>` of the sandbox whose container made the request, as its
+   * route carries it: what a log names the session by, without waking it.
+   */
+  readonly sandboxName?: string;
+  /**
    * The sandbox whose container made the request, by the name it was reached
    * by — waking it if it is not in memory. Throws for a sandbox reached without
    * a name.
@@ -164,6 +169,7 @@ export async function sandboxEgress(
         `${upstream.replace(/\/+$/, "")}${url.pathname}${url.search}`
       ),
       env,
+      ...(named === undefined ? {} : { sandboxName: named }),
       sandbox: () => sandboxStub(env, named)
     });
   }
