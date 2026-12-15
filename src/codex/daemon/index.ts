@@ -759,7 +759,7 @@ class CodexConnection implements DriverConnection {
         // An agent given work may start on it before the item that says so completes.
         const learnt =
           root || this.#helpers.has(thread ?? "")
-            ? this.#learnHelpers(item)
+            ? this.#learnHelpers(item, root ? undefined : thread)
             : [];
         return root ? [...learnt, ...this.#itemStarted(item, params)] : learnt;
       }
@@ -897,7 +897,9 @@ class CodexConnection implements DriverConnection {
   ): DriverSignal[] {
     // The agents the root starts, and the ones they start in turn.
     const stopped =
-      root || this.#helpers.has(thread ?? "") ? this.#learnHelpers(item) : [];
+      root || this.#helpers.has(thread ?? "")
+        ? this.#learnHelpers(item, root ? undefined : thread)
+        : [];
     if (!root) return stopped;
     if (item.type === "agentMessage")
       return [...stopped, ...this.#said(item, turn)];
@@ -910,9 +912,12 @@ class CodexConnection implements DriverConnection {
    * The agents an item names. One is the work of the run that last gave it
    * some: its spawn, or a follow-up task, which Codex reports as the root's
    * `interacted` activity. A report of how one is doing leaves it with that run.
+   * Work an agent gives is its own run's, however late it is announced, and
+   * not the work of the run being read: `from` is that agent's thread.
    */
-  #learnHelpers(item: Item): DriverSignal[] {
-    const run = this.#keys.run;
+  #learnHelpers(item: Item, from?: string): DriverSignal[] {
+    const run =
+      from === undefined ? this.#keys.run : this.#helpers.get(from)?.run;
     const learnt: string[] = [];
     if (item.type === "subAgentActivity") {
       const thread = str(item.agentThreadId);

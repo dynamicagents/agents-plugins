@@ -307,6 +307,12 @@ interface LiveProcess {
   named: boolean;
 }
 
+/** A memory file's content, and the version of it the identity holds. */
+interface HeldFile {
+  content: string;
+  writtenAt: number;
+}
+
 class LiveSession implements AdapterSession {
   readonly #options: SessionAdapterOptions;
   readonly #context: AdapterContext;
@@ -323,7 +329,13 @@ class LiveSession implements AdapterSession {
    * The memory the identity holds as the home last saw it: the last render's,
    * with this session's own writes since. Unset while no memory is kept.
    */
-  #memory: Map<string, { content: string; writtenAt: number }> | undefined;
+  #memory: Map<string, HeldFile> | undefined;
+  /**
+   * Each memory file as the last commit read it, by path. One that differs
+   * from it now was written after that commit, and a render leaves it alone.
+   * Unset when that commit read nothing.
+   */
+  #read: Map<string, string> | undefined;
   #closed = false;
   #syncing: Promise<void> = Promise.resolve();
 
@@ -476,7 +488,11 @@ class LiveSession implements AdapterSession {
    * touched.
    *
    * Without `memory`, the memory the CLI wrote is not committed yet, so it is
-   * left as it is, and so is the version the next commit is made from.
+   * left as it is, and so is the version the next commit is made from. A file
+   * the CLI wrote, created or deleted after the commit before the render read
+   * it is left too, for the run's end to commit from the version it was
+   * written over: Codex's consolidation writes in the background, so it may
+   * land while the prelude is fetched.
    */
   async #render(prelude: RunPrelude, memory: boolean): Promise<void> {
     const fs = this.#options.fs;
@@ -494,7 +510,7 @@ class LiveSession implements AdapterSession {
       if (inside(dir, file.path) && this.#memoryFile(file.path))
         wanted.set(file.path, file.content);
     }
-    this.#memory =
+    const next: Map<string, HeldFile> | undefined =
       prelude.memory === null
         ? undefined
         : new Map(
@@ -502,16 +518,28 @@ class LiveSession implements AdapterSession {
               .filter((file) => wanted.has(file.path))
               .map((file) => [file.path, file])
           );
+    const read = this.#read;
+    const present = new Set<string>();
+    const since = new Set<string>();
     for (const file of await fs.files(dir)) {
       const path = file.slice(dir.length + 1);
       if (!this.#memoryFile(path)) continue;
-      const content = wanted.get(path);
-      if (content === undefined) await fs.rm(file);
-      else if (new TextDecoder().decode(await fs.read(file)) === content)
-        wanted.delete(path);
+      present.add(path);
+      const content = new TextDecoder().decode(await fs.read(file));
+      if (read && read.get(path) !== content) since.add(path);
+      else if (!wanted.has(path)) await fs.rm(file);
+      else if (wanted.get(path) === content) wanted.delete(path);
     }
+    for (const path of read?.keys() ?? [])
+      if (!present.has(path)) since.add(path);
     for (const [path, content] of wanted)
-      await fs.write(inside(dir, path)!, content);
+      if (!since.has(path)) await fs.write(inside(dir, path)!, content);
+    for (const path of since) {
+      const was = this.#memory?.get(path);
+      if (was) next?.set(path, was);
+      else next?.delete(path);
+    }
+    this.#memory = next;
   }
 
   #memoryFile(path: string): boolean {
@@ -532,17 +560,18 @@ class LiveSession implements AdapterSession {
   /** Each write on the version it was made from. */
   async #commitMemoryNow(): Promise<void> {
     const held = this.#memory;
+    this.#read = undefined;
     if (!held) return;
     const fs = this.#options.fs;
     const dir = this.#options.driver.memoryDir(this.#home);
     const now = Date.now();
     const writes: MemoryWrite[] = [];
-    const seen = new Set<string>();
+    const read = new Map<string, string>();
     for (const file of await fs.files(dir)) {
       const path = file.slice(dir.length + 1);
       if (!this.#memoryFile(path)) continue;
-      seen.add(path);
       const content = new TextDecoder().decode(await fs.read(file));
+      read.set(path, content);
       const was = held.get(path);
       if (was?.content === content) continue;
       writes.push({
@@ -552,8 +581,9 @@ class LiveSession implements AdapterSession {
         basedOn: was?.writtenAt ?? null
       });
     }
+    this.#read = read;
     for (const [path, was] of held) {
-      if (!seen.has(path))
+      if (!read.has(path))
         writes.push({
           path,
           content: null,

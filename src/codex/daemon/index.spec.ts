@@ -1099,6 +1099,70 @@ describe("agents the root starts", () => {
     expect(interrupts(wire)).toHaveLength(2);
   });
 
+  it("stops an agent that an earlier run's agent starts late, though the next run is being read", () => {
+    const wire = connect();
+    started(wire);
+    wire.connection.input("delegate", "u-1");
+    wire.reply("turn/start", { turn: turn("t-1") });
+    wire.say("turn/started", { threadId: "th-1", turn: turn("t-1") });
+    wire.say("item/completed", {
+      threadId: "th-1",
+      turnId: "t-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "s",
+        tool: "spawnAgent",
+        receiverThreadIds: ["th-a"]
+      }
+    });
+    wire.say("turn/started", { threadId: "th-a", turn: turn("t-a") });
+    wire.say("turn/completed", {
+      threadId: "th-1",
+      turn: turn("t-1", "completed")
+    });
+    wire.connection.ended();
+    expect(interrupts(wire)).toEqual([{ threadId: "th-a", turnId: "t-a" }]);
+    wire.connection.input("again", "u-2");
+    wire.reply("turn/start", { turn: turn("t-2") }, "op-2");
+    // The first run's agent announces agents it started before its interrupt
+    // landed: one before its turn starts, one after.
+    wire.say(
+      "item/completed",
+      {
+        threadId: "th-a",
+        turnId: "t-a",
+        item: {
+          type: "collabAgentToolCall",
+          id: "s-n",
+          tool: "spawnAgent",
+          receiverThreadIds: ["th-n"]
+        }
+      },
+      "op-2"
+    );
+    wire.say("turn/started", { threadId: "th-n", turn: turn("t-n") }, "op-2");
+    wire.say("turn/started", { threadId: "th-m", turn: turn("t-m") }, "op-2");
+    wire.say(
+      "item/started",
+      {
+        threadId: "th-a",
+        turnId: "t-a",
+        item: {
+          type: "subAgentActivity",
+          id: "a-m",
+          agentThreadId: "th-m",
+          kind: "started"
+        }
+      },
+      "op-2"
+    );
+    expect(interrupts(wire)).toEqual([
+      { threadId: "th-a", turnId: "t-a" },
+      { threadId: "th-n", turnId: "t-n" },
+      { threadId: "th-m", turnId: "t-m" }
+    ]);
+  });
+
   it("stops an agent whose turn starts after its run was stopped", () => {
     const wire = connect();
     started(wire);

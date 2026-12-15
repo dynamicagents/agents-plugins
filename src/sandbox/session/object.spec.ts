@@ -1135,6 +1135,76 @@ describe("only Codex", () => {
     ).toEqual(["MEMORY.md: consolidated", "rollout_summaries/r1.md: r1"]);
   });
 
+  it("keeps what Codex writes to memory while the run's prelude is fetched, and commits it at the run's end", async () => {
+    const session = await freshSession("during-prelude", "codex");
+    await session.identity.configure({
+      memory: [
+        { path: "MEMORY.md", content: "old", writtenAt: 100, writtenBy: "x" },
+        {
+          path: "raw_memories.md",
+          content: "raw",
+          writtenAt: 100,
+          writtenBy: "x"
+        }
+      ]
+    });
+    await session.submit("first", "op-1");
+    await ended(session);
+    const home = (await cli(session)).spawns[0]!.home;
+    const memory = `${home}/.codex/memories_v2`;
+    // Consolidation landing after the run's first commit read the folder.
+    await session.stub.writeDuringPrelude({
+      [`${memory}/MEMORY.md`]: "consolidated",
+      [`${memory}/rollout_summaries/r1.md`]: "r1",
+      [`${memory}/raw_memories.md`]: null
+    });
+    await session.submit("second", "op-2");
+    await ended(session, 2);
+
+    expect(await session.stub.diskFile(`${memory}/MEMORY.md`)).toBe(
+      "consolidated"
+    );
+    expect(
+      await session.stub.diskFile(`${memory}/rollout_summaries/r1.md`)
+    ).toBe("r1");
+    expect(await session.stub.diskFile(`${memory}/raw_memories.md`)).toBeNull();
+    expect(
+      (await session.identity.memory())
+        ?.map((file) => `${file.path}: ${file.content}`)
+        .sort()
+    ).toEqual(["MEMORY.md: consolidated", "rollout_summaries/r1.md: r1"]);
+  });
+
+  it("commits what Codex writes while the prelude is fetched from the version it wrote over, so a newer one from another session wins", async () => {
+    const session = await freshSession("during-prelude-stale", "codex");
+    await session.identity.configure({
+      memory: [
+        { path: "MEMORY.md", content: "old", writtenAt: 100, writtenBy: "x" }
+      ]
+    });
+    await session.submit("first", "op-1");
+    await ended(session);
+    const home = (await cli(session)).spawns[0]!.home;
+    const memory = `${home}/.codex/memories_v2`;
+    await session.identity.configure({
+      memory: [
+        { path: "MEMORY.md", content: "theirs", writtenAt: 200, writtenBy: "y" }
+      ]
+    });
+    await session.stub.writeDuringPrelude({
+      [`${memory}/MEMORY.md`]: "consolidated"
+    });
+    await session.submit("second", "op-2");
+    await ended(session, 2);
+    expect(
+      (await session.identity.memory())?.map((file) => file.content)
+    ).toEqual(["theirs"]);
+    // The next run renders the identity's over the write it refused.
+    await session.submit("third", "op-3");
+    await ended(session, 3);
+    expect(await session.stub.diskFile(`${memory}/MEMORY.md`)).toBe("theirs");
+  });
+
   it("keeps Codex's memory baseline through renders and containers, so only a changed folder consolidates", async () => {
     const session = await freshSession("baseline", "codex");
     await session.identity.configure({

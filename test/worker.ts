@@ -15,6 +15,7 @@ import {
   HarnessSessionObject,
   SandboxObjectBase,
   SESSION_HOST,
+  SESSION_PATHS,
   sandboxEgress,
   sessionEgress,
   type HarnessSessionConfig,
@@ -363,6 +364,8 @@ const clis = new Map<
     holds: Holds;
     fs: MemoryFs | undefined;
     kept: unknown[];
+    /** Written to the disk as the next prelude is fetched, or `null` to delete. */
+    duringPrelude: Record<string, string | null>;
   }
 >();
 
@@ -373,7 +376,8 @@ function cliOf(id: DurableObjectId) {
       record: emptyRecord(),
       holds: new Holds(),
       fs: undefined,
-      kept: []
+      kept: [],
+      duringPrelude: {}
     };
     clis.set(id.toString(), cli);
   }
@@ -407,9 +411,15 @@ abstract class TestSessionBase extends HarnessSessionObject {
         driver: this.driver(),
         spawn: this.fakeSpawn(fs, cli.record, cli.holds),
         fs,
-        fetch: (input, init) => {
+        fetch: async (input, init) => {
           const binding = fakeOf(ctx.id).intercepts.get(SESSION_HOST);
           if (!binding) throw new Error(`nothing intercepts ${SESSION_HOST}`);
+          if (new URL(String(input)).pathname === SESSION_PATHS.prelude) {
+            const writes = Object.entries(cli.duringPrelude);
+            cli.duringPrelude = {};
+            for (const [path, text] of writes)
+              await (text === null ? fs.rm(path) : fs.write(path, text));
+          }
           return binding.fetch(input, init);
         },
         homes: TEST_HOMES,
@@ -454,6 +464,15 @@ abstract class TestSessionBase extends HarnessSessionObject {
   /** What the CLI was asked and did, across this sandbox's containers. */
   cli(): CliRecord {
     return structuredClone(cliOf(this.ctx.id).record);
+  }
+
+  /**
+   * Write (or with `null` delete) files on the disk as the next prelude is
+   * fetched: a CLI's background work landing between a run's first memory
+   * commit and the render.
+   */
+  writeDuringPrelude(files: Record<string, string | null>): void {
+    cliOf(this.ctx.id).duringPrelude = files;
   }
 
   /** Whether the CLI is held on `name` now. */
