@@ -114,10 +114,16 @@ request came from, never by anything the request says. `sessionEgress` takes cor
 
 **Reclaiming keeps the ledger.** `reclaimIfIdle` drops the container and the CLI's conversation, and
 keeps the runs, their events and the scope: the event numbers never restart under the identity's
-cursor. The next run starts a fresh conversation.
+cursor. The next run starts a fresh conversation. A session reclaims itself a week after its last
+use, so a deployment keeps no list of sessions to sweep.
 
-`sessionConfig()` sets how long a session sits idle after a run before its conversation is compacted,
-and what a compaction keeps; `beforeRun()` runs as each run's prelude is read.
+**An idle conversation compacts before its prompt cache lapses**: five minutes before, by the
+lifetime each CLI's session class declares (`promptCacheMs`). The compaction then reads the
+conversation cached, and the next run starts on a short one rather than paying for the whole of it
+uncached. Claude Code is told to ask for an hour, so it compacts 55 minutes after a run; the
+Responses API keeps a cache for 30 minutes at most, so Codex compacts at 25.
+
+`sessionConfig()` says what a compaction keeps; `beforeRun()` runs as each run's prelude is read.
 
 ## Egress
 

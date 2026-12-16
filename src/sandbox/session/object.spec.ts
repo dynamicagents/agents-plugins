@@ -33,6 +33,8 @@ interface Cli {
   memory: (name: string) => string;
   /** The compaction a session with the test config asks for. */
   compaction: { instructions: string };
+  /** How long after a run an idle conversation compacts: five minutes before its prompt cache lapses. */
+  compactAfterMs: number;
   /** What one abort sends it. */
   interrupt: CliRecord["interrupts"][number];
   /** A file of its home, and text it holds with memory off. */
@@ -47,6 +49,7 @@ const CLAUDE: Cli = {
   stateDir: ".claude/projects",
   memory: (name) => name,
   compaction: { instructions: "keep the plan" },
+  compactAfterMs: 55 * 60_000,
   interrupt: { cancelQueued: true },
   memoryOff: {
     path: ".claude/settings.json",
@@ -71,6 +74,7 @@ const CODEX: Cli = {
   stateDir: ".codex/sessions",
   memory: (name) => `extensions/ad_hoc/notes/${name}`,
   compaction: { instructions: `${CODEX_COMPACT_PROMPT}\n\nkeep the plan` },
+  compactAfterMs: 25 * 60_000,
   interrupt: {},
   memoryOff: { path: ".codex/config.toml", holds: "memories = false" },
   launched: (spawn) => {
@@ -151,6 +155,24 @@ const notes = (events: HarnessEvent[]) =>
   events.flatMap((e) => (e.type === "note" ? [e.text] : []));
 
 /** The object's own jobs, from the queue's table. */
+const DAY = 24 * 60 * 60_000;
+const WEEK = 7 * DAY;
+
+/** When the session's job `fn` is next due. */
+const jobAt = (session: Session, fn: string) =>
+  runInDurableObject(
+    session.stub,
+    (_, state) => jobs(state).find((job) => job.fn === fn)?.time
+  );
+const compactAt = (session: Session) => jobAt(session, "session:compact");
+const reclaimAt = (session: Session) => jobAt(session, "session:reclaim");
+
+/** The sandbox's last use, as its base records it. */
+const lastUsed = (session: Session, at: number) =>
+  runInDurableObject(session.stub, (_, state) =>
+    state.storage.put("sandbox:last-used", at)
+  );
+
 const jobs = (state: DurableObjectState) =>
   state.storage.sql
     .exec<{ fn: string; time: number }>(
@@ -669,9 +691,9 @@ describe.each([CLAUDE, CODEX])("$label", (h) => {
       const scheduled = await runInDurableObject(session.stub, (_, state) =>
         jobs(state)
       );
-      expect(
-        scheduled.find((job) => job.fn === "session:compact")?.time
-      ).toBeGreaterThan(Date.now() + 50_000);
+      const at = scheduled.find((job) => job.fn === "session:compact")?.time;
+      expect(at).toBeGreaterThan(Date.now() + h.compactAfterMs - 60_000);
+      expect(at).toBeLessThanOrEqual(Date.now() + h.compactAfterMs);
       await runInDurableObject(session.stub, (instance) =>
         instance.onJob(due("session:compact"))
       );
@@ -687,6 +709,80 @@ describe.each([CLAUDE, CODEX])("$label", (h) => {
       expect(said(await ended(session, 2)).at(-1)).toMatchObject({
         outcome: { status: "done", text: "answer: after" }
       });
+    });
+
+    it("never compacts while a run is open, and a later run's end moves the compaction", async () => {
+      const session = await freshSession("compact-open", h.cli);
+      await session.submit("first", "op-1");
+      await ended(session);
+      const first = await compactAt(session);
+      await session.submit("tool t8", "op-2");
+      await held(session, "t8");
+      await runInDurableObject(session.stub, (instance) =>
+        instance.onJob(due("session:compact"))
+      );
+      await session.stub.free("t8");
+      await ended(session, 2);
+      expect((await cli(session)).compactions).toEqual([]);
+      expect(await compactAt(session)).toBeGreaterThanOrEqual(first!);
+    });
+  });
+
+  describe("reclaim", () => {
+    it("reclaims itself a week after its last use, keeping the ledger", async () => {
+      const session = await freshSession("self-reclaim", h.cli);
+      await session.submit("first", "op-1");
+      const before = await ended(session);
+      const at = await reclaimAt(session);
+      expect(at).toBeGreaterThan(Date.now() + WEEK - 60_000);
+      expect(at).toBeLessThanOrEqual(Date.now() + WEEK);
+
+      await lastUsed(session, Date.now() - WEEK - 1);
+      await runInDurableObject(session.stub, (instance) =>
+        instance.onJob(due("session:reclaim"))
+      );
+      expect(await session.events()).toEqual(before);
+      await session.submit("second", "op-2");
+      await ended(session, 2);
+      const record = await cli(session);
+      expect(record.spawns).toHaveLength(2);
+      expect(record.spawns[1]!.resumed).toBeUndefined();
+    });
+
+    it("waits a week from a use since, such as an idle compaction", async () => {
+      const session = await freshSession("reclaim-later", h.cli);
+      await session.submit("first", "op-1");
+      await ended(session);
+      await lastUsed(session, Date.now() - DAY);
+      await runInDurableObject(session.stub, (instance) =>
+        instance.onJob(due("session:reclaim"))
+      );
+      const at = await reclaimAt(session);
+      expect(at).toBeGreaterThan(Date.now() + WEEK - DAY - 60_000);
+      expect(at).toBeLessThanOrEqual(Date.now() + WEEK - DAY);
+      await session.submit("second", "op-2");
+      await ended(session, 2);
+      expect((await cli(session)).spawns).toHaveLength(1);
+    });
+
+    it("is not reclaimed while a run is open, and the run's end sets it again", async () => {
+      const session = await freshSession("reclaim-open", h.cli);
+      await session.submit("first", "op-1");
+      await ended(session);
+      await session.submit("tool t9", "op-2");
+      await held(session, "t9");
+      await lastUsed(session, Date.now() - WEEK - 1);
+      await runInDurableObject(session.stub, (instance) =>
+        instance.onJob(due("session:reclaim"))
+      );
+      await session.stub.free("t9");
+      expect(said(await ended(session, 2)).at(-1)).toMatchObject({
+        outcome: { status: "done" }
+      });
+      expect((await cli(session)).spawns).toHaveLength(1);
+      expect(await reclaimAt(session)).toBeGreaterThan(
+        Date.now() + WEEK - 60_000
+      );
     });
   });
 

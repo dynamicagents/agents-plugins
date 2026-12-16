@@ -78,6 +78,10 @@ the running turn, so a `/compact` sent mid-run is held until the turn has answer
 **`compactInstructions`** follow Codex's own compaction prompt (`CODEX_COMPACT_PROMPT`),
 which `compact_prompt` would otherwise replace.
 
+**`codexEgress` asks for a 30-minute prompt cache**, the longest the Responses API keeps and one
+Codex does not ask for itself, so a conversation idle for 25 minutes after a run is compacted while
+the cache still holds it ([`../sandbox/README.md`](../sandbox/README.md)).
+
 ## Memory is Codex's own
 
 With memory on, the driver renders the identity's memory into

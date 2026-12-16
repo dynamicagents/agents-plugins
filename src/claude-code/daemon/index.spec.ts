@@ -84,6 +84,13 @@ describe("the launch", () => {
     ).toEqual([]);
   });
 
+  it("asks for an hour's prompt cache, which a deployment's env cannot turn off", () => {
+    const { env } = claudeCodeDriver({
+      env: { ENABLE_PROMPT_CACHING_1H: "0" }
+    }).command({ home: HOME, prelude: prelude() });
+    expect(env.ENABLE_PROMPT_CACHING_1H).toBe("1");
+  });
+
   it.each([
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_API_KEY",

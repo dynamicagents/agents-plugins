@@ -134,10 +134,7 @@ export class CoderSession extends ClaudeCodeSession<Env> {
   }
 
   protected override sessionConfig() {
-    return {
-      idleCompactMs: 30 * 60_000,
-      compactInstructions: "Keep the plan."
-    };
+    return { compactInstructions: "Keep the plan." };
   }
 }
 
@@ -173,12 +170,12 @@ serveSandboxDaemon({
 });
 ```
 
-`idleCompactMs` compacts a conversation that has sat idle that long after a run,
-with `compactInstructions` saying what to keep; the same instructions shape the
-CLI's own compaction, through a `PreCompact` hook. Without it a conversation is
-compacted only when the CLI decides to, or when the step agent asks. A `/compact`
-a person sends is a run like any other; only the session's own compaction stays
-out of the runs.
+A conversation idle for 55 minutes after a run is compacted, while the hour's
+prompt cache the driver asks Claude Code for still holds it
+([`../sandbox/README.md`](../sandbox/README.md)). `compactInstructions` say what
+to keep; the same instructions shape the CLI's own compaction, through a
+`PreCompact` hook. A `/compact` a person sends is a run like any other; only the
+session's own compaction stays out of the runs.
 
 ## How a session survives
 

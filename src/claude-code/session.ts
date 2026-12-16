@@ -1,5 +1,6 @@
 import type { Harness } from "@dynamicagents/agents-core";
 import { HarnessSessionObject } from "../sandbox/session/object.js";
+import { CLAUDE_CODE_PROMPT_CACHE_MS } from "./cache.js";
 import {
   sandboxHarness,
   type SandboxHarnessOptions
@@ -17,7 +18,9 @@ const CLAUDE_CODE_HARNESS = "claude-code";
  */
 export abstract class ClaudeCodeSession<
   Env extends object = Cloudflare.Env
-> extends HarnessSessionObject<Env> {}
+> extends HarnessSessionObject<Env> {
+  protected readonly promptCacheMs = CLAUDE_CODE_PROMPT_CACHE_MS;
+}
 
 /** Core's `Harness` over a deployment's {@link ClaudeCodeSession} sandboxes: what its step agent's `harness()` returns. */
 export function claudeCodeHarness(
