@@ -155,7 +155,8 @@ const notes = (events: HarnessEvent[]) =>
   events.flatMap((e) => (e.type === "note" ? [e.text] : []));
 
 /** The object's own jobs, from the queue's table. */
-const DAY = 24 * 60 * 60_000;
+const HOUR = 60 * 60_000;
+const DAY = 24 * HOUR;
 const WEEK = 7 * DAY;
 
 /** When the session's job `fn` is next due. */
@@ -166,6 +167,12 @@ const jobAt = (session: Session, fn: string) =>
   );
 const compactAt = (session: Session) => jobAt(session, "session:compact");
 const reclaimAt = (session: Session) => jobAt(session, "session:reclaim");
+
+/** When the session last saw the CLI reach its model. */
+const cacheUsed = (session: Session, at: number) =>
+  runInDurableObject(session.stub, (_, state) =>
+    state.storage.kv.put("session:cache-used", at)
+  );
 
 /** The sandbox's last use, as its base records it. */
 const lastUsed = (session: Session, at: number) =>
@@ -726,6 +733,29 @@ describe.each([CLAUDE, CODEX])("$label", (h) => {
       expect((await cli(session)).compactions).toEqual([]);
       expect(await compactAt(session)).toBeGreaterThanOrEqual(first!);
     });
+
+    it("counts from the CLI's last model call, and sets none once its cache has lapsed", async () => {
+      const session = await freshSession("compact-anchor", h.cli);
+      await session.submit("tool t10", "op-1");
+      await held(session, "t10");
+      const used = Date.now() - 10 * 60_000;
+      await cacheUsed(session, used);
+      await session.stub.abort();
+      await ended(session);
+      const at = await compactAt(session);
+      expect(at).toBeGreaterThanOrEqual(used + h.compactAfterMs);
+      expect(at).toBeLessThan(used + h.compactAfterMs + 60_000);
+
+      const lapsed = await freshSession("compact-lapsed", h.cli);
+      await lapsed.submit("tool t11", "op-1");
+      await held(lapsed, "t11");
+      await cacheUsed(lapsed, Date.now() - 2 * HOUR);
+      await lapsed.stub.abort();
+      await ended(lapsed);
+      // A compaction due in the past would run at once.
+      expect(await compactAt(lapsed)).toBeUndefined();
+      expect((await cli(lapsed)).compactions).toEqual([]);
+    });
   });
 
   describe("reclaim", () => {
@@ -762,6 +792,25 @@ describe.each([CLAUDE, CODEX])("$label", (h) => {
       expect(at).toBeLessThanOrEqual(Date.now() + WEEK - DAY);
       await session.submit("second", "op-2");
       await ended(session, 2);
+      expect((await cli(session)).spawns).toHaveLength(1);
+    });
+
+    it("asks again an hour later when something other than a run held it, even once that hold has gone", async () => {
+      const session = await freshSession("reclaim-held", h.cli);
+      await session.submit("first", "op-1");
+      await ended(session);
+      await lastUsed(session, Date.now() - WEEK - 1);
+      await runInDurableObject(session.stub, async (instance) => {
+        let asked = 0;
+        (
+          instance as unknown as { busyReason(): Promise<string | undefined> }
+        ).busyReason = async () =>
+          asked++ === 0 ? "a sign-in is open" : undefined;
+        await instance.onJob(due("session:reclaim"));
+      });
+      const at = await reclaimAt(session);
+      expect(at).toBeGreaterThan(Date.now() + HOUR - 60_000);
+      expect(at).toBeLessThanOrEqual(Date.now() + HOUR);
       expect((await cli(session)).spawns).toHaveLength(1);
     });
 

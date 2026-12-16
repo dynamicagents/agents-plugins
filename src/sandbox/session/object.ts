@@ -93,6 +93,11 @@ const CONTAINER_SESSION_KEY = "session:container";
 const DEFINITION_KEY = "session:definition";
 /** Whether the CLI has a conversation to compact. */
 const CONVERSED_KEY = "session:conversed";
+/**
+ * When the CLI last reached its model, as near as the session sees: an
+ * operation it started, or anything it said. Its prompt cache lives from then.
+ */
+const CACHE_USED_KEY = "session:cache-used";
 
 /** This class's lifecycle jobs, prefixed as the base's are. */
 const JOBS = {
@@ -397,6 +402,11 @@ export abstract class HarnessSessionObject<
    * After a run ended: the container forgets what it settled, the ledger what
    * is past keeping, and the next run starts, or the idle compaction and the
    * reclaim are set. A later run's end moves both.
+   *
+   * The compaction is due before the cache lapses, counted from the CLI's last
+   * model call rather than the run's end, which an abort during a long tool
+   * call puts well after it. Past that, it is not set: compacting would read
+   * the conversation uncached, which is what the next run's own call costs.
    */
   async #ended(): Promise<void> {
     const id = this.#session;
@@ -409,11 +419,17 @@ export abstract class HarnessSessionObject<
       await this.#deliver(next);
     } else {
       const now = Date.now();
-      await this.jobs.push({
-        id: JOBS.compact,
-        fn: JOBS.compact,
-        time: now + this.promptCacheMs - COMPACT_BEFORE_CACHE_ENDS_MS
-      });
+      const compactAt =
+        (this.ctx.storage.kv.get<number>(CACHE_USED_KEY) ?? now) +
+        this.promptCacheMs -
+        COMPACT_BEFORE_CACHE_ENDS_MS;
+      if (compactAt > now)
+        await this.jobs.push({
+          id: JOBS.compact,
+          fn: JOBS.compact,
+          time: compactAt
+        });
+      else await this.jobs.cancel(JOBS.compact);
       await this.jobs.push({
         id: JOBS.reclaim,
         fn: JOBS.reclaim,
@@ -520,6 +536,7 @@ export abstract class HarnessSessionObject<
     const taken = run.turnOpen
       ? this.runs.foldIn(run.runId, operationId)
       : this.runs.takeTurn(run.runId, [operationId]) !== null;
+    if (taken) this.ctx.storage.kv.put(CACHE_USED_KEY, Date.now());
     if (taken && !run.turnOpen) this.ctx.storage.kv.put(CONVERSED_KEY, true);
     return taken;
   }
@@ -561,6 +578,7 @@ export abstract class HarnessSessionObject<
     if (!said || operationId === null) return false;
     const runId = this.runs.op(operationId)?.runId;
     if (!runId || !this.runs.isRunning(runId)) return false;
+    this.ctx.storage.kv.put(CACHE_USED_KEY, Date.now());
     if (said.kind === "ask") {
       return this.runs.ask(runId, said.askId, said.ask);
     } else if (said.kind === "text") {
@@ -647,23 +665,19 @@ export abstract class HarnessSessionObject<
   /**
    * The session emptied a week after its last use. A use since the job was set,
    * such as an idle compaction, moves it a week from that use; a hold other
-   * than a run, such as a deployment's, asks again later.
+   * than a run, such as a deployment's, asks again later. An open run's end
+   * sets it again.
    */
   async #idleReclaim(): Promise<void> {
     const { reclaimed, idleMs } = await this.reclaimIfIdle(RECLAIM_IDLE_MS);
     if (reclaimed || this.runs.busy()) return;
-    const wait =
-      idleMs < RECLAIM_IDLE_MS
-        ? RECLAIM_IDLE_MS - idleMs
-        : (await this.busyReason())
-          ? RECLAIM_RETRY_MS
-          : undefined;
-    if (wait !== undefined)
-      await this.jobs.push({
-        id: JOBS.reclaim,
-        fn: JOBS.reclaim,
-        time: Date.now() + wait
-      });
+    await this.jobs.push({
+      id: JOBS.reclaim,
+      fn: JOBS.reclaim,
+      time:
+        Date.now() +
+        (idleMs < RECLAIM_IDLE_MS ? RECLAIM_IDLE_MS - idleMs : RECLAIM_RETRY_MS)
+    });
   }
 
   /**

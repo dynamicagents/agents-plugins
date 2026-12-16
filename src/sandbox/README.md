@@ -118,9 +118,10 @@ cursor. The next run starts a fresh conversation. A session reclaims itself a we
 use, so a deployment keeps no list of sessions to sweep.
 
 **An idle conversation compacts before its prompt cache lapses**: five minutes before, by the
-lifetime each CLI's session class declares (`promptCacheMs`). The compaction then reads the
-conversation cached, and the next run starts on a short one rather than paying for the whole of it
-uncached. Claude Code is told to ask for an hour, so it compacts 55 minutes after a run; the
+lifetime each CLI's session class declares (`promptCacheMs`), counted from the CLI's last model call.
+The compaction then reads the conversation cached, and the next run starts on a short one rather
+than paying for the whole of it uncached. A run that ends after its cache lapsed, such as one aborted
+in a long tool call, sets none. Claude Code is told to ask for an hour, so it compacts 55 minutes after a run; the
 Responses API keeps a cache for 30 minutes at most, so Codex compacts at 25.
 
 `sessionConfig()` says what a compaction keeps; `beforeRun()` runs as each run's prelude is read.
