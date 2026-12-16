@@ -276,6 +276,8 @@ export abstract class HarnessSessionObject<
     if (!this.ctx.storage.kv.get(CONVERSED_KEY))
       return { compacted: false, reason: "there is nothing to compact" };
     await this.#compactNow();
+    // The idle compaction set at the last run's end would only repeat it.
+    await this.jobs.cancel(JOBS.compact);
     return { compacted: true };
   }
 

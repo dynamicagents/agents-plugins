@@ -734,6 +734,15 @@ describe.each([CLAUDE, CODEX])("$label", (h) => {
       expect(await compactAt(session)).toBeGreaterThanOrEqual(first!);
     });
 
+    it("drops the idle compaction once one is asked for, which it would only repeat", async () => {
+      const session = await freshSession("compact-asked", h.cli);
+      await session.submit("first", "op-1");
+      await ended(session);
+      expect(await compactAt(session)).toBeDefined();
+      expect(await session.stub.compact()).toEqual({ compacted: true });
+      expect(await compactAt(session)).toBeUndefined();
+    });
+
     it("counts from the CLI's last model call, and sets none once its cache has lapsed", async () => {
       const session = await freshSession("compact-anchor", h.cli);
       await session.submit("tool t10", "op-1");
