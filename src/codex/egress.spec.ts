@@ -11,11 +11,20 @@ import { OPENAI_PLACEHOLDER_HOST } from "./placeholder.js";
 
 const SANDBOX = "CODING_SANDBOX/slot-1";
 
-function send(path: string, method = "POST", options = {}) {
-  const calls: { url: string; headers: Headers }[] = [];
+function send(
+  path: string,
+  method = "POST",
+  options = {},
+  sent: { body?: string; headers?: Record<string, string> } = {}
+) {
+  const calls: { url: string; headers: Headers; body?: string }[] = [];
   const AI = {
     async fetch(url: string, init: RequestInit) {
-      calls.push({ url, headers: new Headers(init.headers) });
+      calls.push({
+        url,
+        headers: new Headers(init.headers),
+        ...(init.body ? { body: await new Response(init.body).text() } : {})
+      });
       return new Response("{}");
     }
   };
@@ -27,9 +36,10 @@ function send(path: string, method = "POST", options = {}) {
         method,
         headers: {
           authorization: "Bearer stray",
-          "x-codex-turn-metadata": "t"
+          "x-codex-turn-metadata": "t",
+          ...sent.headers
         },
-        ...(method === "POST" ? { body: '{"model":"m"}' } : {})
+        ...(method === "POST" ? { body: sent.body ?? '{"model":"m"}' } : {})
       }),
       egressPlan([rule], SANDBOX).http,
       { AI },
@@ -58,6 +68,33 @@ describe("codexEgress", () => {
     expect(calls[0]!.headers.get("cf-aig-metadata")).toBe(
       JSON.stringify({ sandbox: SANDBOX })
     );
+  });
+
+  it("asks for the longest prompt cache the API keeps, unless the request names one", async () => {
+    const forwarded = async (body: string, headers = {}) => {
+      const { calls, response } = send(
+        "/v1/responses",
+        "POST",
+        {},
+        {
+          body,
+          headers
+        }
+      );
+      expect((await response).status).toBe(200);
+      return calls[0]!.body;
+    };
+    expect(JSON.parse((await forwarded('{"model":"m"}'))!)).toEqual({
+      model: "m",
+      prompt_cache_options: { ttl: "30m" }
+    });
+    const named = '{"model":"m","prompt_cache_options":{"ttl":"5m"}}';
+    expect(await forwarded(named)).toBe(named);
+    expect(await forwarded("not json")).toBe("not json");
+    // A compressed body is not read: it goes as it came.
+    expect(
+      await forwarded('{"model":"m"}', { "content-encoding": "zstd" })
+    ).toBe('{"model":"m"}');
   });
 
   it("forwards every request the verified version makes", async () => {

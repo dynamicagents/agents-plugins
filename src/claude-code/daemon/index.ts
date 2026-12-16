@@ -31,6 +31,7 @@ import {
   type ClaudeCodeEvent,
   type ClaudeCodeResult
 } from "../events.js";
+import { CLAUDE_CODE_PROMPT_CACHE_ENV } from "../cache.js";
 import { VERIFIED_CLAUDE_CODE_VERSION } from "../verified.js";
 
 export interface ClaudeCodeDriverOptions {
@@ -199,6 +200,9 @@ function argv(
  * an amend or a rebase keeps the author and stamps a fresh committer. Applied
  * after `env`, so the four keys are one answer.
  *
+ * The prompt cache's hour (`../cache.ts`) is applied after `env` too: the
+ * session times its idle compaction to it.
+ *
  * Where the model is and the placeholder credential are the egress rule's
  * `env`, which the daemon's own environment carries to every turn.
  */
@@ -220,6 +224,7 @@ function sessionEnv(options: ClaudeCodeDriverOptions): Record<string, string> {
           )
         }),
     ...options.env,
+    ...CLAUDE_CODE_PROMPT_CACHE_ENV,
     ...(author
       ? {
           GIT_AUTHOR_NAME: author.name,

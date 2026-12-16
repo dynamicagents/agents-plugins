@@ -33,7 +33,9 @@ import {
   type SessionDriver,
   type SessionSpawn
 } from "../src/sandbox/daemon/session-adapter.js";
+import { CLAUDE_CODE_PROMPT_CACHE_MS } from "../src/claude-code/cache.js";
 import { claudeCodeDriver } from "../src/claude-code/daemon/index.js";
+import { CODEX_PROMPT_CACHE_MS } from "../src/codex/cache.js";
 import { codexDriver } from "../src/codex/daemon/index.js";
 import { containerFor, fakeOf } from "./sandbox/fake-container.js";
 import { TEST_DEFINITION } from "./sandbox/definition.js";
@@ -471,7 +473,7 @@ abstract class TestSessionBase extends HarnessSessionObject {
   }
 
   protected override sessionConfig(): HarnessSessionConfig {
-    return { idleCompactMs: 60_000, compactInstructions: "keep the plan" };
+    return { compactInstructions: "keep the plan" };
   }
 
   /** What the CLI was asked and did, across this sandbox's containers. */
@@ -553,6 +555,8 @@ abstract class TestSessionBase extends HarnessSessionObject {
 
 /** Claude Code's session, over `./sandbox/fake-claude.ts`. */
 export class TestSessionDO extends TestSessionBase {
+  protected readonly promptCacheMs = CLAUDE_CODE_PROMPT_CACHE_MS;
+
   protected driver(): SessionDriver {
     return claudeCodeDriver();
   }
@@ -568,6 +572,8 @@ export class TestSessionDO extends TestSessionBase {
 
 /** Codex's session, over `./sandbox/fake-codex.ts`. */
 export class TestCodexSessionDO extends TestSessionBase {
+  protected readonly promptCacheMs = CODEX_PROMPT_CACHE_MS;
+
   protected driver(): SessionDriver {
     return codexDriver();
   }
