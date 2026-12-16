@@ -57,7 +57,12 @@ export function asAgent(
   return asUser(AGENT_USER, argv, env, cwd);
 }
 
-/** `argv`, run as `user` with no capabilities, in exactly {@link userEnv}`(user, env)`, from `cwd` when given. */
+/**
+ * `argv`, run as `user` with no capabilities, in exactly {@link userEnv}`(user, env)`,
+ * from `cwd` when given. Never as root: a root uid or gid keeps the access its
+ * ownership grants, root's private files included, whatever capabilities it
+ * drops.
+ */
 export function asUser(
   user: SandboxUser,
   argv: readonly string[],
@@ -65,6 +70,10 @@ export function asUser(
   cwd?: string
 ): string[] {
   if (argv.length === 0) throw new Error("asUser: an empty command");
+  if (user.uid === 0 || user.gid === 0)
+    throw new Error(
+      `asUser: never root, and ${user.name} is ${user.uid}:${user.gid}`
+    );
   return [
     SETPRIV,
     `--reuid=${user.uid}`,

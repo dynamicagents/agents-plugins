@@ -105,4 +105,9 @@ describe("asUser", () => {
   it("refuses an empty command", () => {
     expect(() => asUser(OTHER, [])).toThrow(/empty/);
   });
+
+  it("refuses root's uid, and root's gid, each on its own", () => {
+    expect(() => asUser({ ...OTHER, uid: 0 }, ["id"])).toThrow(/never root/);
+    expect(() => asUser({ ...OTHER, gid: 0 }, ["id"])).toThrow(/never root/);
+  });
 });

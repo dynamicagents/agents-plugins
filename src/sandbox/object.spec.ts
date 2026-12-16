@@ -163,13 +163,17 @@ describe("commands", () => {
     expect(command).toEqual(
       expect.arrayContaining(["HOME=/home/keeper", "OWN=1", "HOST_ENV=host"])
     );
-    for (const user of [
-      { name: "root", uid: 0, gid: 0, home: "/root" },
-      { name: "agent", uid: 10001, gid: 10001, home: "/home/agent" }
-    ])
-      await expect(sandbox.runAs(user, ["id"])).rejects.toThrow(
-        /unprivileged user other than the agent/
-      );
+    // In the object: a refusal sent back over RPC is also reported unhandled.
+    await runInDurableObject(sandbox, async (instance) => {
+      for (const [user, refusal] of [
+        [
+          { name: "agent", uid: 10001, gid: 10001, home: "/home/agent" },
+          /other than the agent/
+        ],
+        [{ name: "root", uid: 0, gid: 0, home: "/root" }, /never root/]
+      ] as const)
+        await expect(instance.runAs(user, ["id"])).rejects.toThrow(refusal);
+    });
   });
 
   it("changes into a command's directory as the agent, and hands the platform no cwd", async () => {

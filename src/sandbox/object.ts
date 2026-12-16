@@ -475,18 +475,20 @@ export abstract class SandboxObjectBase<
       timeoutMs?: number;
     } = {}
   ): Promise<ExecResult> {
-    if (user.uid === 0 || user.gid === 0 || user.uid === AGENT_UID)
+    if (user.uid === AGENT_UID)
       throw new Error(
-        `execAs runs as an unprivileged user other than the agent, not ${user.name} (${user.uid}:${user.gid}); the agent's commands go through exec`
+        `execAs runs as a user other than the agent, not ${user.name}; the agent's commands go through exec`
       );
+    // Built first, so a refused user starts no container.
+    const command = asUser(
+      user,
+      argv,
+      { ...this.#cfg.env, ...options.env, ...this.#egress.env },
+      options.cwd
+    );
     await this.ensureRunning();
     return this.#run(
-      asUser(
-        user,
-        argv,
-        { ...this.#cfg.env, ...options.env, ...this.#egress.env },
-        options.cwd
-      ),
+      command,
       options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}
     );
   }
