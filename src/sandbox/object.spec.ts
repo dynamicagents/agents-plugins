@@ -144,6 +144,38 @@ describe("commands", () => {
     expect(fake.execEnvs[at]).toBeNull();
   });
 
+  it("runs a command as another unprivileged user, with the environment exec gives the agent's", async () => {
+    const sandbox = freshSandbox("as-user");
+    await sandbox.ensureRunning();
+    const keeper = {
+      name: "keeper",
+      uid: 10002,
+      gid: 10002,
+      home: "/home/keeper"
+    };
+    await sandbox.runAs(keeper, ["id"], { env: { OWN: "1" } });
+    const command = (await sandbox.fake()).execs.at(-1) ?? [];
+    expect(command.slice(0, 3)).toEqual([
+      "/usr/bin/setpriv",
+      "--reuid=10002",
+      "--regid=10002"
+    ]);
+    expect(command).toEqual(
+      expect.arrayContaining(["HOME=/home/keeper", "OWN=1", "HOST_ENV=host"])
+    );
+    // In the object: a refusal sent back over RPC is also reported unhandled.
+    await runInDurableObject(sandbox, async (instance) => {
+      for (const [user, refusal] of [
+        [
+          { name: "agent", uid: 10001, gid: 10001, home: "/home/agent" },
+          /other than the agent/
+        ],
+        [{ name: "root", uid: 0, gid: 0, home: "/root" }, /never root/]
+      ] as const)
+        await expect(instance.runAs(user, ["id"])).rejects.toThrow(refusal);
+    });
+  });
+
   it("changes into a command's directory as the agent, and hands the platform no cwd", async () => {
     const sandbox = freshSandbox("cwd-agent");
     await sandbox.ensureRunning();

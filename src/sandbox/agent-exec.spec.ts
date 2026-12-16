@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentEnv, asAgent, shellQuote } from "./agent-exec.js";
+import { agentEnv, asAgent, asUser, shellQuote } from "./agent-exec.js";
 
 describe("asAgent", () => {
   it("drops every capability and changes identity in one step, then sets exactly the agent's environment", () => {
@@ -59,7 +59,55 @@ describe("asAgent", () => {
     });
   });
 
+  it("is asUser for the agent", () => {
+    expect(asAgent(["true"], { CI: "1" }, "/workspace")).toEqual(
+      asUser(
+        { name: "agent", uid: 10001, gid: 10001, home: "/home/agent" },
+        ["true"],
+        { CI: "1" },
+        "/workspace"
+      )
+    );
+  });
+
   it("quotes for sh with nothing expanded", () => {
     expect(shellQuote("it's $HOME")).toBe(`'it'\\''s $HOME'`);
+  });
+});
+
+describe("asUser", () => {
+  const OTHER = {
+    name: "keeper",
+    uid: 10002,
+    gid: 10002,
+    home: "/home/keeper"
+  };
+
+  it("drops every capability and becomes the user, in that user's home", () => {
+    expect(asUser(OTHER, ["id"])).toEqual([
+      "/usr/bin/setpriv",
+      "--reuid=10002",
+      "--regid=10002",
+      "--init-groups",
+      "--inh-caps=-all",
+      "--bounding-set=-all",
+      "--",
+      "/usr/bin/env",
+      "-i",
+      "HOME=/home/keeper",
+      "USER=keeper",
+      "LOGNAME=keeper",
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "id"
+    ]);
+  });
+
+  it("refuses an empty command", () => {
+    expect(() => asUser(OTHER, [])).toThrow(/empty/);
+  });
+
+  it("refuses root's uid, and root's gid, each on its own", () => {
+    expect(() => asUser({ ...OTHER, uid: 0 }, ["id"])).toThrow(/never root/);
+    expect(() => asUser({ ...OTHER, gid: 0 }, ["id"])).toThrow(/never root/);
   });
 });
