@@ -45,8 +45,12 @@ export {
   AGENT_GID,
   AGENT_HOME,
   AGENT_UID,
+  AGENT_USER,
   agentEnv,
-  asAgent
+  asAgent,
+  asUser,
+  userEnv,
+  type SandboxUser
 } from "./agent-exec.js";
 export {
   sandboxName,

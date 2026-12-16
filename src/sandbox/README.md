@@ -76,6 +76,10 @@ The RPCs:
   `advisories`, `reclaimIfIdle`;
 - `debug`, which exists only when `debugSecretBinding` names a secret.
 
+A subclass also has `execAs(user, argv)`: a command as another unprivileged user the image creates,
+never root and never the agent, for work whose files and processes the agent's own must not reach.
+A process of the agent's cannot read that user's private files or its environment, or trace it.
+
 An install that finishes leaves the fingerprint of what it installed beside the checkout's mark, on
 the container's disk. `startInstall` on a checkout whose `node_modules` that fingerprint still
 describes installs nothing — a fetch that moved no dependency, or a tree a snapshot or a seed

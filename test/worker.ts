@@ -18,9 +18,11 @@ import {
   SESSION_PATHS,
   sandboxEgress,
   sessionEgress,
+  type ExecResult,
   type HarnessSessionConfig,
   type SandboxEgressRule,
   type SandboxObjectConfig,
+  type SandboxUser,
   type SessionToolServer
 } from "../src/sandbox/index.js";
 // Its own module, not the barrel: that brings core and Think into this Worker.
@@ -92,6 +94,15 @@ export class TestSandboxDO extends SandboxObjectBase {
 
   protected rules(): SandboxEgressRule[] {
     return [];
+  }
+
+  /** {@link SandboxObjectBase.execAs}, which is a subclass's, reached for a spec. */
+  runAs(
+    user: SandboxUser,
+    argv: readonly string[],
+    options: { env?: Record<string, string> } = {}
+  ): Promise<ExecResult> {
+    return this.execAs(user, argv, options);
   }
 
   /** The name this sandbox was reached by, for a rule's handler that calls back into it. */

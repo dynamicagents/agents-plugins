@@ -18,7 +18,14 @@ import {
   type DirectoryBackupGatewayBinding,
   type DirectoryBackupRecord
 } from "@cloudflare/sandbox";
-import { asAgent, AGENT_GID, AGENT_UID, shellQuote } from "./agent-exec.js";
+import {
+  asAgent,
+  asUser,
+  AGENT_GID,
+  AGENT_UID,
+  shellQuote,
+  type SandboxUser
+} from "./agent-exec.js";
 import { deriveAdvisories, type SandboxAdvisory } from "./advisory.js";
 import {
   egressPlan,
@@ -444,6 +451,38 @@ export abstract class SandboxObjectBase<
     await this.ensureRunning();
     return this.#run(
       asAgent(
+        argv,
+        { ...this.#cfg.env, ...options.env, ...this.#egress.env },
+        options.cwd
+      ),
+      options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}
+    );
+  }
+
+  /**
+   * A command as `user`, an unprivileged user the image creates other than the
+   * agent, for work whose files and processes the agent's own must not reach:
+   * a process of the agent's can then neither read that user's private files
+   * nor its environment, nor trace it. Otherwise as {@link exec}: the host's
+   * `env`, its own over that, and every egress rule's over both.
+   */
+  protected async execAs(
+    user: SandboxUser,
+    argv: readonly string[],
+    options: {
+      cwd?: string;
+      env?: Readonly<Record<string, string>>;
+      timeoutMs?: number;
+    } = {}
+  ): Promise<ExecResult> {
+    if (user.uid === 0 || user.gid === 0 || user.uid === AGENT_UID)
+      throw new Error(
+        `execAs runs as an unprivileged user other than the agent, not ${user.name} (${user.uid}:${user.gid}); the agent's commands go through exec`
+      );
+    await this.ensureRunning();
+    return this.#run(
+      asUser(
+        user,
         argv,
         { ...this.#cfg.env, ...options.env, ...this.#egress.env },
         options.cwd
