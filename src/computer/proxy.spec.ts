@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
-import type { SandboxAdvisory } from "../sandbox/advisory.js";
-import { SANDBOX_RUNTIME_KEY } from "../sandbox/name.js";
+import {
+  SANDBOX_RUNTIME_KEY,
+  type SandboxAdvisory
+} from "@dynamicagents/agents-harnesses/sandbox/client";
 import { testPluginContext } from "../../test/helpers.js";
 import type { ComputerClient } from "./client.js";
 import {

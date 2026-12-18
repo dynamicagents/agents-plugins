@@ -11,7 +11,7 @@
  * what lets {@link guardPath} run before a tool opens the workspace at all.
  */
 
-import { normalizeAbsolute } from "../sandbox/workspace.js";
+import { normalizeAbsolute } from "@dynamicagents/agents-harnesses/sandbox/client";
 
 /** Whether any segment of `path` is exactly `segment`. */
 function hasSegment(path: string, segment: string): boolean {
@@ -78,8 +78,8 @@ export function walkSkips(directory: string, root: string): string[] {
  * root to the sandbox, which normalises before it confines, so a comparison
  * here that read them literally would answer no to a walk that then went ahead
  * from the root and came back with the agent's own directories in it. The
- * normaliser is {@link file://../sandbox/workspace.ts normalizeAbsolute}, shared
- * with that confinement so the two cannot disagree.
+ * normaliser is agents-harnesses' `normalizeAbsolute`, the one that
+ * confinement uses, so the two cannot disagree.
  */
 function atRoot(directory: string, root: string): boolean {
   const resolved = normalizeAbsolute(directory);

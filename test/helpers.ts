@@ -1,5 +1,5 @@
 import type { ThinkWorkspace } from "@cloudflare/think";
-import type { PluginContext } from "@dynamicagents/agents-core";
+import type { PluginContext } from "@dynamicagents/agents-harnesses/think";
 import type { Tool, ToolSet } from "ai";
 
 /**

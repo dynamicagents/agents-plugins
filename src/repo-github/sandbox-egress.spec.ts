@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { egressPlan, sandboxEgress } from "../sandbox/egress.js";
+import {
+  egressPlan,
+  sandboxEgress
+} from "@dynamicagents/agents-harnesses/sandbox/client";
 import {
   branchAllowed,
   GITHUB_TOKEN_PLACEHOLDER,

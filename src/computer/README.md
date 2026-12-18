@@ -1,16 +1,17 @@
 # `@dynamicagents/agents-plugins/computer`
 
 An agent's tools over a container. The container itself — the Durable Object,
-its git and its install — is [`/sandbox`](../sandbox/), whose checkout is the
-container's own disk.
+its git and its install — is agents-harnesses' [`/sandbox`](https://github.com/dynamicagents/agents-harnesses/tree/main/src/sandbox), whose
+checkout is the container's own disk.
 
 ```ts
+import { ThinkSessionAgent } from "@dynamicagents/agents-harnesses/think";
 import {
   computer,
   computerWorkspace
 } from "@dynamicagents/agents-plugins/computer";
 
-class Coder extends StepAgent<Env> {
+class CoderSession extends ThinkSessionAgent<Env> {
   override workspace = computerWorkspace(
     { binding: this.env.CODING_SANDBOX, sandboxName: () => this.name },
     () => this.pluginContext().runtime()
@@ -100,4 +101,5 @@ token never enters the container at all.
 
 ## Requirements
 
-[`/sandbox`](../sandbox/)'s, with `ripgrep`, `timeout` and `pkill` in the image.
+agents-harnesses' [`/sandbox`](https://github.com/dynamicagents/agents-harnesses/tree/main/src/sandbox)'s, with `ripgrep`, `timeout` and `pkill` in the
+image.

@@ -1,7 +1,10 @@
 import type { ToolSet } from "ai";
-import { definePlugin, PluginSetupError } from "@dynamicagents/agents-core";
-import type { AgentPlugin } from "@dynamicagents/agents-core";
-import type { SandboxAdvisory } from "../sandbox/advisory.js";
+import {
+  type AgentPlugin,
+  definePlugin,
+  PluginSetupError
+} from "@dynamicagents/agents-harnesses/think";
+import type { SandboxAdvisory } from "@dynamicagents/agents-harnesses/sandbox/client";
 import type { ComputerClient } from "./client.js";
 import { workspaceRoute } from "./proxy.js";
 import { computerContext } from "./context.js";
@@ -10,15 +13,15 @@ import { fileTools } from "./tools-file.js";
 import { grepTools } from "./tools-grep.js";
 
 /**
- * `@dynamicagents/agents-plugins/computer` — an agent's tools over a `/sandbox`
- * container: `exec`, `grep` and `edit`, and `computerWorkspace`, the agent's own
+ * `@dynamicagents/agents-plugins/computer` — an agent's tools over an
+ * agents-harnesses `/sandbox` container: `exec`, `grep` and `edit`, and `computerWorkspace`, the agent's own
  * `this.workspace`, which Think's `read`, `write`, `delete`, `find` and `list`
  * go through.
  *
  * The container itself — the Durable Object, its git, its install — is
- * `@dynamicagents/agents-plugins/sandbox`. This plugin reaches it over RPC, never
- * through its object, so an agent that holds the tools carries no container
- * backend.
+ * `@dynamicagents/agents-harnesses/sandbox`. This plugin reaches it over RPC,
+ * never through its object, and imports only `/sandbox/client`, so an agent
+ * that holds the tools carries no container backend.
  *
  * The agent's own workspace has to be the sandbox's — `computerWorkspace` — or
  * Think's `read` and `write` would work on a different tree from `exec`. The

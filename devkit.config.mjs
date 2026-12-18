@@ -34,37 +34,17 @@ export default {
   },
 
   exports: {
-    /** Subpaths that are a container image's entrypoint, never a Worker's import. */
-    nodeOnly: ["./sandbox/daemon"],
-
     /**
      * The subpaths a subpath may reach besides its own, by declaration. Its
-     * presence is what turns the own-directory rule on for this package.
+     * presence is what turns the own-directory rule on for this package, and
+     * no plugin here reaches another's.
      *
-     * `/computer` is an agent's tools over a `/sandbox` object and cannot run
-     * without one, so reaching it costs a consumer nothing it was not already
-     * carrying. It reaches `/sandbox`'s leaf modules, never its object, which is
-     * what keeps the container backend out of a bundle that holds only the tools.
+     * `/computer` and `/repo-github` build on a sandbox through
+     * agents-harnesses' `/sandbox/client`, which holds what reaches a sandbox
+     * from outside its object and never the object, so a bundle holding only
+     * their tools carries no container backend.
      */
-    buildsOn: {
-      "./computer": ["./sandbox"],
-      // Its egress rule and its git are a sandbox's: the contract they meet is `/sandbox`'s.
-      "./repo-github": ["./sandbox"],
-      // The image's entrypoint shares the object's constants and its session wire.
-      "./sandbox/daemon": ["./sandbox"],
-      // A session sandbox: its object, its harness and its egress rule.
-      "./claude-code": ["./sandbox"],
-      // The Claude Code CLI as a sandbox daemon's driver, with this plugin's parser and cards.
-      "./claude-code/daemon": [
-        "./claude-code",
-        "./sandbox",
-        "./sandbox/daemon"
-      ],
-      // A session sandbox: its object, its harness and its egress rule.
-      "./codex": ["./sandbox"],
-      // The Codex app-server as a sandbox daemon's driver, with this plugin's cards.
-      "./codex/daemon": ["./codex", "./sandbox", "./sandbox/daemon"]
-    },
+    buildsOn: {},
 
     /**
      * A root barrel re-exports every plugin, so importing one would pull in all
@@ -75,7 +55,7 @@ export default {
 
   linkLocal: {
     /** Checkouts this package builds against. A missing one is an error. */
-    siblings: ["agents-core"],
+    siblings: ["agents-core", "agents-harnesses"],
 
     /**
      * Packed too when present, skipped when not.

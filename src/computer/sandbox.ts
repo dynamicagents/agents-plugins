@@ -1,5 +1,10 @@
 import type { ThinkWorkspace } from "@cloudflare/think";
-import type { SandboxAdvisory } from "../sandbox/advisory.js";
+import {
+  RUN_DIR,
+  SANDBOX_ROOT,
+  type SandboxAdvisory,
+  sandboxNameFromRuntime
+} from "@dynamicagents/agents-harnesses/sandbox/client";
 import type {
   ComputerClient,
   ComputerFs,
@@ -7,9 +12,6 @@ import type {
   GrepMatch,
   GrepOptions
 } from "./client.js";
-import { RUN_DIR } from "../sandbox/constants.js";
-import { SANDBOX_ROOT } from "../sandbox/workspace.js";
-import { sandboxNameFromRuntime } from "../sandbox/name.js";
 import { routedWorkspace } from "./proxy.js";
 
 /**

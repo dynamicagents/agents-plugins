@@ -1,5 +1,7 @@
-import { definePlugin } from "@dynamicagents/agents-core";
-import type { AgentPlugin } from "@dynamicagents/agents-core";
+import {
+  type AgentPlugin,
+  definePlugin
+} from "@dynamicagents/agents-harnesses/think";
 import { repoContext } from "./context.js";
 import { checkTools } from "./tools-checks.js";
 import { cloneTools } from "./tools-clone.js";
@@ -35,7 +37,7 @@ export { isBranchName } from "./url.js";
 export { GITHUB_MCP_URL, GITHUB_MCP_TOOLS } from "./mcp.js";
 
 /**
- * Over a `/sandbox` object: the sandbox's egress rule for GitHub, and the
+ * Over an agents-harnesses `/sandbox` object: the sandbox's egress rule for GitHub, and the
  * `RepoGit` that runs the container's own git behind it.
  */
 export {
@@ -53,7 +55,7 @@ export { sandboxRepoGit, type SandboxGitHost } from "./sandbox-git.js";
  * request, on GitHub.
  *
  * Layered over a container rather than owning one: it needs a shell with `git`
- * on it, and `@dynamicagents/agents-plugins/sandbox` provides exactly that through
+ * on it, and `@dynamicagents/agents-harnesses/sandbox` provides exactly that through
  * `sandboxExec`. Passing `exec` in rather than importing that plugin keeps the
  * two independent — a host with its own container can use this against that
  * instead, and the tests here need no container at all.

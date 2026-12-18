@@ -1,5 +1,5 @@
 import type { ThinkWorkspace } from "@cloudflare/think";
-import type { SandboxAdvisory } from "../sandbox/advisory.js";
+import type { SandboxAdvisory } from "@dynamicagents/agents-harnesses/sandbox/client";
 import type { ComputerClient } from "./client.js";
 import { withFileLock } from "./file-lock.js";
 import { writeGate } from "./gate.js";

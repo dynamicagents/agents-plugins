@@ -13,7 +13,7 @@ import {
   repo,
   sandboxRepoGit
 } from "@dynamicagents/agents-plugins/repo-github";
-import { sandboxExec } from "@dynamicagents/agents-plugins/sandbox";
+import { sandboxExec } from "@dynamicagents/agents-harnesses/sandbox/client";
 
 repo({
   // Runs in the container, as the agent. Never given a credential.
@@ -32,8 +32,8 @@ Tools: `repo_clone`, `repo_fetch`, `repo_status`, `repo_diff`, `repo_commit`,
 `tools: [...]` offers only the tools named, and the context the model reads names
 only those. An agent that coordinates others' work — reading pull requests, never
 writing one — takes the read tools and nothing it would be told to finish with.
-Core's `restrictTools` is the wrong instrument here: it drops a plugin's context
-whole.
+The `think` harness's `restrictTools` is the wrong instrument here: it drops a
+plugin's context whole.
 
 Everything past `repo_open_pr` is what a model reaches for `gh` to do — read an
 issue, check a pull request, leave a comment, answer a review. They are here
@@ -113,7 +113,7 @@ fork that wants a gate has its agent ask first, through core's `ask_user`.
 
 Two injected dependencies, and the line between them is the trust boundary rather
 than a matter of taste. `exec` is anything that runs a command in the container —
-[`/sandbox`](../sandbox/)'s `sandboxExec` is one such thing, and injecting it
+agents-harnesses' [`/sandbox`](https://github.com/dynamicagents/agents-harnesses/tree/main/src/sandbox)'s `sandboxExec` is one such thing, and injecting it
 keeps the two plugins independent, so a host with its own container can use this
 against that and the tests here need no container at all. `git` is the other side:
 the three operations that talk to GitHub, with the credential never inside the

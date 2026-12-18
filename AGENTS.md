@@ -4,6 +4,13 @@
 how to test it. This file holds the conventions that are not about any one
 plugin.
 
+Every plugin here is a `think` plugin, written against the plugin contract in
+[`agents-harnesses`](https://github.com/dynamicagents/agents-harnesses)' `/think`.
+The harnesses, and the sandbox a CLI harness runs in, are that package's too:
+`/computer` and `/repo-github` reach a sandbox through its `/sandbox/client`,
+and lint refuses the `/sandbox` barrel in `src/`, which would load the object
+into every bundle holding their tools.
+
 **Read this with the workspace's `AGENTS.md`.** This file is what is specific to
 plugins. The rules that span the train live one level up, in
 [`dev-agents`](https://github.com/dynamicagents/dev-agents/blob/main/AGENTS.md),
@@ -69,18 +76,21 @@ release protocol, which publishes it to npm over OIDC and only then cuts the tag
 The bump is the decision to ship. The protocol is dev-agents'
 `.github/workflows/npm-release.yml`, and its comments hold the rest.
 
-Core ships first. A version here whose peer range admits a core that is not yet
-on the registry is one nobody can install.
+Core ships first, then agents-harnesses, then this package. A version here whose
+peer range admits a core or a harnesses that is not yet on the registry is one
+nobody can install.
 
 **A minor is for a break a consumer's build cannot see**, and everything else is a patch, a
 break the build names included; the line is the `releases` skill's, installed in the
-workspace. Here that makes a minor of a core floor raised onto a newer core minor, a
-tool's name or input the model already calls (a deployment's prompts name tools, and
-nothing compiles a prompt), and a secret, binding or env var a plugin reads. A core minor
-this package runs on unchanged is admitted by raising the core range's ceiling past it and
-keeping its floor, in a patch; the floor goes up only when a change here needs the new minor.
+workspace. Here that makes a minor of a core or harnesses floor raised onto a newer
+minor, a tool's name or input the model already calls (a deployment's prompts name
+tools, and nothing compiles a prompt), and a secret, binding or env var a plugin reads.
+An upstream minor this package runs on unchanged is admitted by raising that range's
+ceiling past it and keeping its floor, in a patch; the floor goes up only when a change
+here needs the new minor.
 
-**The core references say different things, and both are load-bearing.** The
+**The core and harnesses references say different things, and both are
+load-bearing.** The
 `peerDependency` stays a semver range, because that is the only one a published
 consumer installs against — a git ref there would name a moving branch in somebody
 else's `node_modules`. The `devDependency` is what this repo builds and tests
@@ -180,188 +190,6 @@ is narrow and worth having: this suite is not the thing holding the pin.
 that ceiling and of what to re-check before lifting it, and core's `vitest` peer
 range bounds it for whatever release carries that range. Lift it here only in the
 round that lifts it there.
-
----
-
-## Updating Claude Code
-
-The `claude-code` plugin's sandbox egress (`src/claude-code/egress.ts`) and
-stream parser (`src/claude-code/events.ts`) are written against one CLI version's traffic:
-its auth header, its `anthropic-beta` list, the endpoints it calls, the fields of its
-`stream-json` lines. A newer CLI can move any of it, and a deployment would find out
-only in a running container. So the version is pinned. `VERIFIED_CLAUDE_CODE_VERSION`
-(`src/claude-code/verified.ts`) is the one this package was last checked against, and
-a deployment's image pins the same one. It moves only after the probe passes on the
-new version, and the workspace's weekly dependency round runs it.
-
-```bash
-npm run probe:claude-code                  # the registry's latest; stops if already verified
-npm run probe:claude-code -- <version>     # a version, or any dist-tag
-npm run probe:claude-code -- --record      # and make it the verified version
-npm run probe:claude-code -- --live        # through AI Gateway to the real API
-npm run probe:claude-code -- --keep        # keep the temporary directory
-```
-
-**What it runs.** It stands in for a session sandbox. The CLI is installed into a
-temporary directory, never over the machine's own `claude`, and run by the real
-`sessionAdapter` and `claudeCodeDriver`, as an image's daemon runs them: one
-long-lived process per session, with the run's Definition rendered into the session's
-home and read by the driver's own parser. A stand-in for the session host serves the
-prelude, takes the memory writes and answers the session's tools. The CLI's traffic
-goes to the placeholder hosts over plain HTTP, through a local proxy standing in for
-the platform's interception, so every request to Anthropic goes through the real
-`sandboxEgress` and `claudeCodeEgress`, and on through a fake `AI` binding to a fake
-Anthropic, or with `--live` through AI Gateway to the real API.
-
-Offline, one session runs: a plain run; an input steered in while a tool runs; one
-sent while the answer streams; an abort with an input queued behind it; a new
-Definition version, which respawns the CLI on the same conversation; and `/compact`.
-The session then opens again on an empty disk from what the adapter kept, as in a new
-container, and resumes; and a session whose conversation is gone must make no model
-call. `--live` runs the plain run, the new version, the new container and the missing
-conversation, since the rest is scripted by the fake. Its client's own startup
-requests are expected; `/v1/messages` is what the missing conversation must not reach.
-
-**It fails when:**
-
-- a `stream-json` line does not parse;
-- a run does not end `done` with the fake's reply, or ends before every line it wrote
-  is `completed` or `cancelled`;
-- a result's usage, turns, duration or cost do not read back. The fake reports a
-  distinct count for each field, because the parser reads a renamed field as zero
-  rather than failing;
-- the session's own tools are searched for rather than offered, or the soul or memory
-  is not sent;
-- an input sent while a tool runs is not folded into that turn, or one sent while the
-  answer streams does not run as a turn of its own inside the same run;
-- an abort does not end the turn, cancel the input queued behind it and leave the CLI
-  running;
-- a new Definition version does not respawn the CLI with `--resume` on the same
-  conversation and send the new soul;
-- `/compact` does not run on the same process with the instructions the `PreCompact`
-  hook prints;
-- a new container does not restore the conversation and resume it;
-- a resume of a conversation that is gone does not end the run saying why, or spends a
-  model call doing it;
-- a model call does not reach the gateway at Anthropic's path;
-- a forwarded request still carries the placeholder, an `x-api-key` or an
-  `authorization`, or does not name its sandbox in `cf-aig-metadata`.
-
-**What changed is reported, not failed.** The run is compared with the verified
-version's capture: each endpoint's header values, with `anthropic-beta` split into its
-flags, endpoints added or gone, and each kind of line's fields. The report also lists
-what the fake answered with a 404, what the egress did not forward, and any host
-outside Anthropic the proxy refused.
-That is what a reviewer reads before taking the bump, so it goes in the PR.
-
-**The capture** is `test/fixtures/claude-code-probe-capture.json`: the verified
-version's requests and its runs' lines, and what the fake answered them with. Header
-values that vary by machine or run are recorded as `*`, and temporary paths are taken
-out of the lines. `egress.spec.ts` and `events.spec.ts` read it, so `npm test`
-checks the egress and the parser against what the verified version actually sends and
-prints. The probe writes it and prettier skips it; do not edit it by hand. It is not a
-VCR cassette: a cassette holds what a Worker's `fetch` gets back, and this holds what a
-CLI we do not write sends and prints.
-
-**`--record`** writes the capture and `verified.ts` together, and a spec fails when
-their versions differ. It takes only a passing, offline run: a live run's traffic
-depends on the gateway it ran on.
-
-**`--live`** forwards to AI Gateway's REST endpoint for the gateway named by
-`AI_GATEWAY` (`default` when unset) on `CLOUDFLARE_ACCOUNT_ID`, authorized by
-`AI_GATEWAY_TOKEN`, so the gateway pays as it would in a deployment. The probe reads
-the token from the environment and never prints it.
-
-**A bump is:**
-
-1. `npm run probe:claude-code` passes;
-2. the same run with `--record`, then `npm test` against the new capture;
-3. both files committed in the round's PR, with the report of what changed;
-4. once that is on `main`, a deployment that pins the image (Looping-AI/coding-agents
-   does) moves its pin, and its `npm run check` fails until the two agree.
-
-If the probe fails, the pin stays where it is and the round says which check failed.
-
-**What it cannot see** is the container itself: the agent user, the platform's
-interception of the placeholder hosts, the daemon's own `fetch` to the session host,
-and the `AI` binding's own `fetch`. A deployment's smoke test covers those after it
-ships.
-
-It needs `npm` on the PATH, and no credential unless `--live`. It imports the package
-from `dist/`, so the npm script builds first.
-
-## Updating Codex
-
-The `codex` plugin's driver (`src/codex/daemon/index.ts`) and egress rule
-(`src/codex/egress.ts`) are written against one Codex version's app-server and
-traffic: its JSON-RPC methods and items, the configuration keys it honours, the tools
-it offers the model, the backend paths it calls. So the version is pinned the same way:
-`VERIFIED_CODEX_VERSION` (`src/codex/verified.ts`), which a deployment's image installs,
-moves only after `probe:codex` passes on the new version, in the weekly dependency round.
-
-```bash
-npm run probe:codex                  # the registry's latest; stops if already verified
-npm run probe:codex -- <version>     # a version, or any dist-tag
-npm run probe:codex -- --record      # and make it the verified version
-npm run probe:codex -- --live        # through AI Gateway to the real API
-npm run probe:codex -- --keep        # keep the temporary directory, its requests and lines
-```
-
-**What it runs** is what `probe:claude-code` runs, with Codex: the real `sessionAdapter`,
-`codexDriver` and `codexEgress`, over a local proxy, through a fake `AI` binding to a
-fake Responses API, or with `--live` through AI Gateway to the real one, as
-`probe:claude-code`'s `--live` does.
-
-Offline, one session runs: a plain run; an input steered in while a tool runs; one sent
-while the answer streams; an abort with an input folded into the turn; a message Codex
-sends the person mid-turn, and a question its own tool asks; a request to remember,
-whose note syncs; an agent the model starts and leaves working, and one it starts
-before an abort; a new Definition version; and `/compact`. The session then moves to a
-new container twice, the second time with nothing new for Codex's memory, and a session
-whose conversation is gone starts anew.
-`--live` runs the plain run, the new version, the new container and the missing
-conversation, on the model `CODEX_MODEL` names, as a deployment names one: Codex's own
-default can be a model the gateway does not serve.
-
-**It fails when:**
-
-- a line is not JSON-RPC, or a run does not end with the fake's reply;
-- the soul, the memory summary, a skill or the session's own tools do not reach the
-  model, or Codex's own question tool or its agents are not offered;
-- a steer is not folded into the running turn, an answer being streamed survives an
-  input sent meanwhile, or an abort does not end the turn and leave Codex running and
-  idle;
-- a message Codex sends the person mid-turn does not reach them as text, or becomes the
-  answer;
-- a question Codex's own tool asks is not the run's ask, or is said as text;
-- a note the model writes does not reach the identity, or Codex's own files do;
-- an agent left working at the end of a run, or at an abort, is not stopped;
-- a new Definition version does not respawn Codex on the same conversation and compact
-  it so the new soul is sent, or a compaction does not carry Codex's prompt and the
-  deployment's instructions;
-- a new container does not resume the conversation, Codex does not consolidate memory it
-  has not seen, or it consolidates memory it has;
-- a conversation Codex cannot resume is not started anew with a note;
-- a request is forwarded anywhere but the gateway's `v1/responses`, carries an
-  `authorization` or an `x-api-key`, or does not name its sandbox in
-  `cf-aig-metadata`;
-- Codex reports a configuration key the driver writes as unknown.
-
-**What changed is reported, not failed**, as for Claude Code: each endpoint's headers,
-each kind of line's fields and each item type, and the tools the model is offered,
-against the verified version's capture. The report also lists what the egress did not
-forward. It goes in the PR.
-
-**The capture** is `test/fixtures/codex-probe-capture.json`, written with
-`verified.ts` by `--record` and read by `src/codex/daemon/index.spec.ts`. The probe
-writes it; do not edit it by hand.
-
-**A bump is** the same four steps as Claude Code's, with `probe:codex`.
-
-**What it cannot see** is the container: the agent user, the platform's interception,
-how Codex sandboxes its own memory agent on Linux, and the `AI` binding's own `fetch`.
-How the real API answers what the egress forwards is `--live`'s, and spends the
-gateway's credit.
 
 ---
 

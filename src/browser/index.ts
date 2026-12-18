@@ -1,5 +1,7 @@
-import { definePlugin } from "@dynamicagents/agents-core";
-import type { AgentPlugin } from "@dynamicagents/agents-core";
+import {
+  type AgentPlugin,
+  definePlugin
+} from "@dynamicagents/agents-harnesses/think";
 import {
   Browser,
   DurableBrowserSessionStore,

@@ -1,7 +1,10 @@
 import { tool } from "ai";
 import { z } from "zod";
-import { definePlugin, truncateOutput } from "@dynamicagents/agents-core";
-import type { AgentPlugin } from "@dynamicagents/agents-core";
+import { truncateOutput } from "@dynamicagents/agents-core";
+import {
+  type AgentPlugin,
+  definePlugin
+} from "@dynamicagents/agents-harnesses/think";
 
 /**
  * `@dynamicagents/agents-plugins/scratch` — a place to work that is not a repository.

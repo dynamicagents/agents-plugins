@@ -1,4 +1,4 @@
-import { SANDBOX_ROOT } from "../sandbox/workspace.js";
+import { SANDBOX_ROOT } from "@dynamicagents/agents-harnesses/sandbox/client";
 import type { RepoGit, RepoGitResult } from "./index.js";
 
 /**

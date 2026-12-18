@@ -1,13 +1,13 @@
 import {
   renderAdvisory,
-  shapeOf,
-  type SandboxAdvisory
-} from "../sandbox/advisory.js";
+  type SandboxAdvisory,
+  shapeOf
+} from "@dynamicagents/agents-harnesses/sandbox/client";
 
 /**
  * What one shell command has to wait for, and what to say when it never ran.
  *
- * {@link file://../sandbox/advisory.ts} decides what is true about the sandbox and how
+ * agents-harnesses' sandbox advisory decides what is true about the sandbox and how
  * to word it; this file decides what that means for a command about to run.
  * {@link needsDependencies} is the part that cannot move there — it is a
  * question about the *command*, and it is what stops `cat README.md` queueing

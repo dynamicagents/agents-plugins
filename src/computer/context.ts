@@ -1,7 +1,9 @@
 import { withAbort } from "@dynamicagents/agents-core";
-import type { SandboxAdvisory } from "../sandbox/advisory.js";
-import { DEFAULT_EXEC_TIMEOUT_MS } from "../sandbox/exec.js";
-import { SANDBOX_ROOT } from "../sandbox/workspace.js";
+import {
+  DEFAULT_EXEC_TIMEOUT_MS,
+  SANDBOX_ROOT,
+  type SandboxAdvisory
+} from "@dynamicagents/agents-harnesses/sandbox/client";
 import type { ComputerClient } from "./client.js";
 import { execGate, writeGate, type ExecGate } from "./gate.js";
 import type { ComputerToolsConfig } from "./index.js";
