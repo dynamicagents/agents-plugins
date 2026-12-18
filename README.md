@@ -1,6 +1,7 @@
 # @dynamicagents/agents-plugins
 
-**Optional, composable capabilities for a Dynamic Agent on the `think` harness.**
+**Optional, composable capabilities for a Dynamic Agent.** A `think` session installs them
+as plugins, and a CLI harness's container takes GitHub's egress rule from `/repo-github`.
 
 One subpath per plugin, one factory per subpath, config passed at instantiation. Your bundle
 grows only with what you import.
