@@ -38,7 +38,9 @@ export { GITHUB_MCP_URL, GITHUB_MCP_TOOLS } from "./mcp.js";
 
 /**
  * Over an agents-harnesses `/sandbox` object: the sandbox's egress rule for GitHub, and the
- * `RepoGit` that runs the container's own git behind it.
+ * `RepoGit` that runs the container's own git behind it. The rule is
+ * `/repo-github/egress`'s too, which is where a build that installs no plugin, a
+ * CLI harness's container above all, imports it from.
  */
 export {
   GITHUB_TOKEN_PLACEHOLDER,
@@ -47,7 +49,7 @@ export {
   ownerTokenVariable,
   type GitHubSandboxEgressOptions,
   type GitPushPolicy
-} from "./sandbox-egress.js";
+} from "./egress/index.js";
 export { sandboxRepoGit, type SandboxGitHost } from "./sandbox-git.js";
 
 /**

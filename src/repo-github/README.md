@@ -140,6 +140,10 @@ that knows them. A planted hook reads only the placeholder, and over git can do 
 only what those rules allow. A sandbox given the API as well is bounded there by GitHub
 alone, which is what [Protect the repositories](#protect-the-repositories) is for.
 
+`githubSandboxEgress` is exported from `/repo-github/egress` as well, which holds the rule
+alone. A build with no `think` session imports it from there, a CLI harness's container
+above all, since this plugin is written against Think.
+
 Everything else still runs in the container through `exec`, because none of it needs
 to authenticate: `status`, `diff`, `add`, `commit`, `checkout`. That is the whole
 rule for changing this plugin — an operation that talks to GitHub does not belong

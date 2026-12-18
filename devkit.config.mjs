@@ -43,6 +43,11 @@ export default {
      * agents-harnesses' `/sandbox/client`, which holds what reaches a sandbox
      * from outside its object and never the object, so a bundle holding only
      * their tools carries no container backend.
+     *
+     * `/repo-github/egress` needs no entry, and must never get one. Its
+     * directory is inside `/repo-github`'s, so the plugin reaches it as its
+     * own, while it reaches nothing of the plugin's: that is what keeps Think
+     * out of a CLI harness's container, which imports it alone.
      */
     buildsOn: {},
 

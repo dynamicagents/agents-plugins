@@ -39,6 +39,10 @@
       "types": "./dist/repo-github/index.d.ts",
       "import": "./dist/repo-github/index.js"
     },
+    "./repo-github/egress": {
+      "types": "./dist/repo-github/egress/index.d.ts",
+      "import": "./dist/repo-github/egress/index.js"
+    },
     "./scratch": {
       "types": "./dist/scratch/index.d.ts",
       "import": "./dist/scratch/index.js"
@@ -76,6 +80,17 @@
     "ai": "^7.0.88",
     "just-bash": "^3.0.1",
     "zod": "^4.4.3"
+  },
+  "peerDependenciesMeta": {
+    "@cloudflare/computer": {
+      "optional": true
+    },
+    "@cloudflare/think": {
+      "optional": true
+    },
+    "just-bash": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@cloudflare/computer": "^0.8.0",

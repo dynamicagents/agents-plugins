@@ -6,7 +6,7 @@ import type { RepoGit, RepoGitResult } from "./index.js";
  *
  * The workspace ran them in its object, beside the token. Here they run where
  * the checkout is, as the agent, with only the placeholder. The sandbox carries
- * `githubSandboxEgress` (`./sandbox-egress.ts`), whose environment sends
+ * `githubSandboxEgress` (`./egress/sandbox-egress.ts`), whose environment sends
  * github.com to the intercepted host and whose handler swaps the token in and
  * holds a push to its policy. So the container still never holds the token, and
  * a push the policy refuses is refused before GitHub sees it.

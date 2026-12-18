@@ -9,7 +9,10 @@ Every plugin here is a `think` plugin, written against the plugin contract in
 The harnesses, and the sandbox a CLI harness runs in, are that package's too:
 `/computer` and `/repo-github` reach a sandbox through its `/sandbox/client`,
 and lint refuses the `/sandbox` barrel in `src/`, which would load the object
-into every bundle holding their tools.
+into every bundle holding their tools. `/repo-github/egress` is the one subpath
+that is not a plugin: GitHub's egress rule alone, for a CLI harness's container.
+It reaches nothing outside its own directory, which is what keeps Think out of
+that container's bundle, so nothing in it may import the plugin's files.
 
 **Read this with the workspace's `AGENTS.md`.** This file is what is specific to
 plugins. The rules that span the train live one level up, in
@@ -112,6 +115,13 @@ unreleased `main` still carries the last released version number, so while a git
 is in place the installed core is that version plus whatever has landed since. That
 is the cost of batching releases, and it is why the range is checked against the tree
 rather than against the manifest.
+
+**Think's packages are optional peers.** `@cloudflare/think`, `@cloudflare/computer`
+and `just-bash` are what every plugin here runs on, but `/repo-github/egress` needs
+none of them, and a CLI harness's container imports it alone. Required, they would
+make npm install Think into every CLI project with a GitHub token; optional, a `think`
+agent lists them itself, as agents-harnesses' `/think` already asks it to. So a
+Think-only package a plugin starts to need is an optional peer too.
 
 ---
 
