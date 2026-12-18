@@ -1,14 +1,20 @@
 # @dynamicagents/agents-plugins
 
 **Optional, composable capabilities for a Dynamic Agent.** A `think` session installs them
-as plugins, and a CLI harness's container takes GitHub's egress rule from `/repo-github`.
+as plugins, and a CLI harness's container takes GitHub's egress rule from `/repo-github/egress`.
 
 One subpath per plugin, one factory per subpath, config passed at instantiation. Your bundle
 grows only with what you import.
 
 ```bash
 npm install @dynamicagents/agents-plugins
+# and, for a plugin, the packages of the `think` harness that hosts it:
+npm install @cloudflare/think @cloudflare/computer just-bash
 ```
+
+Those three are optional peers. Every plugin runs on them, and a `think` agent installs
+them for its harness anyway, but `/repo-github/egress` needs none of them, so a CLI agent
+that takes only GitHub's egress rule installs no Think.
 
 > The agent side of Dynamic Agents:
 > [`@dynamicagents/agents-core`](https://github.com/dynamicagents/agents-core) (the mandatory foundation) ·
@@ -85,6 +91,12 @@ narrows a plugin to the tools an install names.
 
 Each directory has its own README with the config shape and a paste-ready `wrangler.jsonc`
 snippet — a plugin cannot add its own binding, which is why it declares what it needs.
+
+`/repo-github/egress` is the one subpath that is not a plugin: `githubSandboxEgress`, the
+egress rule that keeps a sandbox's GitHub token on the Worker side. `/repo-github` exports
+it too, beside the plugin; import it from `/repo-github/egress` when the build has no
+`think` session, because the plugin is written against Think and brings its module graph
+with it.
 
 ---
 

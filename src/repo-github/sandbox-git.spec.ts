@@ -6,7 +6,7 @@ import { sandboxRepoGit, type SandboxGitHost } from "./sandbox-git.js";
  * Credentialed git as the container's own, in a sandbox carrying the GitHub
  * rule, behind a fake container: what is run, as whom, and what comes back.
  * That the egress swaps the token and holds a push to its policy is
- * `./sandbox-egress.spec.ts`'s.
+ * `./egress/sandbox-egress.spec.ts`'s.
  */
 
 const ALLOWED = ["github.com"];

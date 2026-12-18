@@ -4,7 +4,7 @@ import {
   forward,
   type SandboxEgressRule
 } from "@dynamicagents/agents-harnesses/sandbox/client";
-import { PROTECTED_BRANCHES } from "./url.js";
+import { PROTECTED_BRANCHES } from "./branches.js";
 
 /**
  * GitHub from inside a sandbox, with the token on the Worker side: the
@@ -40,7 +40,7 @@ import { PROTECTED_BRANCHES } from "./url.js";
  * Those placeholders route; they protect nothing. Any process in the container
  * can present any of them, exactly as it can present the one placeholder, so
  * every owner whose token a sandbox holds is reachable from it as the
- * deployment's account, and each wants the protection `./README.md` describes
+ * deployment's account, and each wants the protection `../README.md` describes
  * under "Protect the repositories".
  */
 
@@ -110,7 +110,7 @@ export interface GitHubSandboxEgressOptions {
   /**
    * Intercept `api.github.com` as well, so `gh` works as the deployment's
    * account. Nothing here reads those requests, so GitHub alone bounds them:
-   * `./README.md`, under "Protect the repositories", says how to set that up.
+   * `../README.md`, under "Protect the repositories", says how to set that up.
    */
   api?: boolean;
   /**

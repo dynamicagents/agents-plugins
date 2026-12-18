@@ -7,6 +7,8 @@
  * other than what it appears to name.
  */
 
+import { PROTECTED_BRANCHES } from "./egress/branches.js";
+
 /**
  * The one host whose API these tools talk to.
  *
@@ -22,13 +24,8 @@ export const GITHUB_HOST = "github.com";
 /** The hosts a clone URL may name. `RepoConfig.allowedHosts` overrides it. */
 export const DEFAULT_ALLOWED_HOSTS = [GITHUB_HOST];
 
-/** Branch names a push must never target, whatever the model believes. */
-export const PROTECTED_BRANCHES = new Set([
-  "main",
-  "master",
-  "trunk",
-  "develop"
-]);
+/** Branch names a push must never target: the egress's list, so both guards read one. */
+export { PROTECTED_BRANCHES };
 
 /**
  * A branch name git would accept but this plugin must not, because it can

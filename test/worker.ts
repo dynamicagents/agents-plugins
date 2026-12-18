@@ -13,8 +13,8 @@ import {
   fakeOf,
   withControlSession
 } from "@dynamicagents/agents-harnesses/sandbox/testing";
-// Its own module, not the barrel: that brings core and Think into this Worker.
-import { githubSandboxEgress } from "../src/repo-github/sandbox-egress.js";
+// Its own subpath, not the plugin's: that brings core and Think into this Worker.
+import { githubSandboxEgress } from "../src/repo-github/egress/index.js";
 
 /**
  * The Worker under test.
