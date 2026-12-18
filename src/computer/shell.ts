@@ -1,4 +1,4 @@
-import { shellQuote } from "../sandbox/agent-exec.js";
+import { shellQuote } from "@dynamicagents/agents-harnesses/sandbox/client";
 
 /**
  * Run a command under {@link file://./index.ts ComputerToolsConfig.shell} with its

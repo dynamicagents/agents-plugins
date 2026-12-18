@@ -25,11 +25,7 @@
   "durable_objects": {
     "bindings": [
       { "name": "TEST_SANDBOX", "class_name": "TestSandboxDO" },
-      { "name": "TEST_SANDBOX_HTTPS", "class_name": "TestSandboxHttpsDO" },
-      { "name": "TEST_SANDBOX_GIT", "class_name": "TestSandboxGitDO" },
-      { "name": "TEST_SESSION", "class_name": "TestSessionDO" },
-      { "name": "TEST_CODEX_SESSION", "class_name": "TestCodexSessionDO" },
-      { "name": "TEST_IDENTITY", "class_name": "TestIdentity" }
+      { "name": "TEST_SANDBOX_GIT", "class_name": "TestSandboxGitDO" }
     ]
   },
 
@@ -41,20 +37,13 @@
   // named environment here would need its own copy.
   "worker_loaders": [{ "binding": "LOADER" }],
 
-  // `new_sqlite_classes`, not `new_classes`: the harness keeps its sessions in
-  // `ctx.storage.sql`, which only exists on a SQLite-backed Durable Object.
-  // Never deployed, so one tag.
+  // `new_sqlite_classes`, not `new_classes`: the sandbox object keeps its
+  // state in `ctx.storage.sql`, which only exists on a SQLite-backed Durable
+  // Object. Never deployed, so one tag.
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": [
-        "TestSandboxDO",
-        "TestSandboxHttpsDO",
-        "TestSandboxGitDO",
-        "TestSessionDO",
-        "TestCodexSessionDO",
-        "TestIdentity"
-      ]
+      "new_sqlite_classes": ["TestSandboxDO", "TestSandboxGitDO"]
     }
   ]
 }

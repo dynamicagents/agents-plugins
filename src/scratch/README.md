@@ -5,7 +5,7 @@ not a checkout.
 
 ```ts
 import { scratch } from "@dynamicagents/agents-plugins/scratch";
-import { sandboxExec } from "@dynamicagents/agents-plugins/sandbox";
+import { sandboxExec } from "@dynamicagents/agents-harnesses/sandbox/client";
 
 scratch({
   // Runs in the container. Nothing here ever needs a credential.
@@ -129,5 +129,5 @@ told the rule instead of being left to discover it.
 ## Requirements
 
 None of its own. It needs a shell in a container — `exec` is injected, so
-[`/sandbox`](../sandbox/)'s `sandboxExec` is one source of it and a host with its
+agents-harnesses' [`/sandbox`](https://github.com/dynamicagents/agents-harnesses/tree/main/src/sandbox)'s `sandboxExec` is one source of it and a host with its
 own container is another. No credential, no binding, no secret.

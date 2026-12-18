@@ -1,9 +1,9 @@
 import {
   CREDENTIAL_HEADERS,
-  forward,
   type EgressCall,
+  forward,
   type SandboxEgressRule
-} from "../sandbox/egress.js";
+} from "@dynamicagents/agents-harnesses/sandbox/client";
 import { PROTECTED_BRANCHES } from "./url.js";
 
 /**

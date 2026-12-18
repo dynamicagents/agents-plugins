@@ -1,6 +1,7 @@
 # @dynamicagents/agents-plugins
 
-**Optional, composable capabilities for a Dynamic Agent.**
+**Optional, composable capabilities for a Dynamic Agent.** A `think` session installs them
+as plugins, and a CLI harness's container takes GitHub's egress rule from `/repo-github`.
 
 One subpath per plugin, one factory per subpath, config passed at instantiation. Your bundle
 grows only with what you import.
@@ -11,31 +12,36 @@ npm install @dynamicagents/agents-plugins
 
 > The agent side of Dynamic Agents:
 > [`@dynamicagents/agents-core`](https://github.com/dynamicagents/agents-core) (the mandatory foundation) ·
+> [`@dynamicagents/agents-harnesses`](https://github.com/dynamicagents/agents-harnesses) (the harness an agent runs on, exactly one) ·
 > **`@dynamicagents/agents-plugins`** (this) ·
 > [`create-dynamicagents`](https://github.com/dynamicagents/create-dynamicagents) (scaffolds an agent that composes them: `npm create dynamicagents`).
 >
 > Coming from `@dynamicagents/plugins`: the subpaths are the same, so replace the dependency and
 > every import specifier, and take `@dynamicagents/agents-core` at the range [`package.json`](package.json) peers on.
+>
+> `/claude-code`, `/codex` and the `/sandbox` they run in are harnesses and what a harness
+> needs, so they are `@dynamicagents/agents-harnesses`', at the same subpaths: change the
+> package name in those imports.
 
 ---
 
 ## The one file you edit
 
-An agent installs plugins by listing them in `getPlugins()`, on a `StepAgent` from
-`@dynamicagents/agents-core/agent` or a `SubAgent` from `@dynamicagents/agents-core/subagent`:
+A `think` session installs plugins by listing them in `getPlugins()`, on a
+`ThinkSessionAgent` or a `SubAgent`, both from `@dynamicagents/agents-harnesses/think`:
 
 ```ts
 // src/agents/coder/agent.ts
-import { StepAgent } from "@dynamicagents/agents-core/agent";
+import { ThinkSessionAgent } from "@dynamicagents/agents-harnesses/think";
 import { browser } from "@dynamicagents/agents-plugins/browser";
 import {
   computer,
   computerWorkspace
 } from "@dynamicagents/agents-plugins/computer";
-// `sandboxConfig` names the `/sandbox` object this agent works in.
+// `sandboxConfig` names the agents-harnesses `/sandbox` object this agent works in.
 import { repo } from "@dynamicagents/agents-plugins/repo-github";
 
-export class Coder extends StepAgent<Env> {
+export class CoderSession extends ThinkSessionAgent<Env> {
   // The tools run commands in a container, so the agent's own workspace —
   // what Think's `read` and `write` work on — has to be that container's.
   override workspace = computerWorkspace(sandboxConfig(this.env), () =>
@@ -52,33 +58,30 @@ export class Coder extends StepAgent<Env> {
 }
 ```
 
-Delete a line and that module leaves your bundle entirely. Nothing in core imports a plugin,
+Delete a line and that module leaves your bundle entirely. Nothing in core or agents-harnesses imports a plugin,
 and there is **no root barrel** — `@dynamicagents/agents-plugins` on its own does not resolve — so the
 guarantee is structural rather than a tree-shaker's opinion. `npm run verify:exports` asserts
 it on the built graph before every publish.
 
 `getPlugins()` is a method, not a module-level array: on Workers `env` does not exist at
-module scope. Core checks the list when the agent starts — every declared binding present,
+module scope. The session checks the list when it starts — every declared binding present,
 every tool name offered once — so a wiring fault fails the start with a sentence naming the
 plugin, not the first turn.
 
 A plugin's tools are the same wherever it is installed, so what a sub-agent must not have is
-left out of its own `getPlugins()`, and `restrictTools` from `@dynamicagents/agents-core` narrows a
-plugin to the tools an install names.
+left out of its own `getPlugins()`, and `restrictTools` from `@dynamicagents/agents-harnesses/think`
+narrows a plugin to the tools an install names.
 
 ---
 
 ## The plugins
 
-| Subpath                            | What it adds                                                                                              | Needs                                              |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| [`/browser`](src/browser/)         | Drive a persistent browser by writing code, over Browser Run                                              | `BROWSER` (paid plan), `LOADER`                    |
-| [`/claude-code`](src/claude-code/) | A harness whose sessions are a long-lived Claude Code, one sandbox per context                            | `AI`, a gateway that pays for the model calls      |
-| [`/codex`](src/codex/)             | A harness whose sessions are a long-lived Codex, one sandbox per context                                  | `AI`, a gateway that pays for the model calls      |
-| [`/computer`](src/computer/)       | An agent's tools over a sandbox — `exec`, `grep`, `edit` — and the workspace Think's file tools use       | a `/sandbox` object                                |
-| [`/repo-github`](src/repo-github/) | Clone, commit, push a branch, open a pull request on GitHub — over any container                          | `GITHUB_TOKEN`, or one per owner                   |
-| [`/sandbox`](src/sandbox/)         | A container whose disk is the checkout, driven from a Durable Object through `agents`' `ContainerHarness` | `@cloudflare/sandbox`, an image running its daemon |
-| [`/scratch`](src/scratch/)         | A throwaway git repository with no remote, for work that needs a container but no checkout                | —                                                  |
+| Subpath                            | What it adds                                                                                        | Needs                                 |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| [`/browser`](src/browser/)         | Drive a persistent browser by writing code, over Browser Run                                        | `BROWSER` (paid plan), `LOADER`       |
+| [`/computer`](src/computer/)       | An agent's tools over a sandbox — `exec`, `grep`, `edit` — and the workspace Think's file tools use | an agents-harnesses `/sandbox` object |
+| [`/repo-github`](src/repo-github/) | Clone, commit, push a branch, open a pull request on GitHub — over any container                    | `GITHUB_TOKEN`, or one per owner      |
+| [`/scratch`](src/scratch/)         | A throwaway git repository with no remote, for work that needs a container but no checkout          | —                                     |
 
 Each directory has its own README with the config shape and a paste-ready `wrangler.jsonc`
 snippet — a plugin cannot add its own binding, which is why it declares what it needs.
@@ -88,7 +91,10 @@ snippet — a plugin cannot add its own binding, which is why it declares what i
 ## Writing one
 
 ```ts
-import { definePlugin, type AgentPlugin } from "@dynamicagents/agents-core";
+import {
+  definePlugin,
+  type AgentPlugin
+} from "@dynamicagents/agents-harnesses/think";
 import { tool } from "ai";
 
 export function scraper(config: { apiKey: () => string }): AgentPlugin {
@@ -108,7 +114,7 @@ The rules the whole design rests on:
 - **Never name a consumer's `Env`.** It is an ambient interface `wrangler types` generates
   into _their_ app. Take bindings and secrets as config, which is also the only thing that
   works on Workers, where `env` has no module scope.
-- **`definePlugin` sets `contractVersion`** from the core you compiled against. Never write
+- **`definePlugin` sets `contractVersion`** from the agents-harnesses you compiled against. Never write
   that number as a literal — the point is that it moves, so a version train that leaves one
   repo behind fails at startup with a sentence instead of a structural-type error.
 - **Give a context block a get-only provider.** A block with no provider is wired as a
@@ -120,30 +126,32 @@ A write that must not happen twice — a comment, a reply — is a Think `action
 `actions(ctx)`, with an idempotency key, so a recovered turn replays it rather than
 repeating it. [`/repo-github`](src/repo-github/) has two.
 
-A plugin that runs an agent's whole conversation, rather than adding tools to one, is a core
-`Harness` a step agent returns from `harness()`: see [`/claude-code`](src/claude-code/).
+A plugin that runs an agent's whole conversation, rather than adding tools to one, is not a
+plugin but a harness: a core `Harness` a step agent returns from `harness()`.
+`@dynamicagents/agents-harnesses` holds them.
 
 ## Testing
 
 Specs run inside real workerd via `@cloudflare/vitest-plugin`, with the harness from
-`@dynamicagents/agents-core/testing`.
+`@dynamicagents/agents-core/testing` and the fake container from
+`@dynamicagents/agents-harnesses/sandbox/testing`.
 
 ```bash
 npm test          # the whole suite, no credentials and no network
 npm run check     # prettier + eslint + tsc + build, then verify:exports over it
 ```
 
-### Working against an unpublished core
+### Working against an unpublished core or harnesses
 
-A plain `npm install` resolves `@dynamicagents/agents-core` from whatever this branch's
-`package.json` declares — `AGENTS.md` says which — and does it right over a local build
-you are testing against.
+A plain `npm install` resolves `@dynamicagents/agents-core` and `@dynamicagents/agents-harnesses`
+from whatever this branch's `package.json` declares — `AGENTS.md` says which — and does it
+right over a local build you are testing against.
 
 ```bash
-npm run link:local   # npm pack + tarball install from ../agents-core
+npm run link:local   # npm pack + tarball install from ../agents-core and ../agents-harnesses
 ```
 
-Run it after changing core, **and after any `npm install` here**, which silently
+Run it after changing either, **and after any `npm install` here**, which silently
 undoes it. Skipping it is quiet and misleading: `tsc` reports errors in _this_
 repo's source for a contract change sitting uninstalled one directory away.
 

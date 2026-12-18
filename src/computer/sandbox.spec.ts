@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PluginSetupError } from "@dynamicagents/agents-core";
+import { PluginSetupError } from "@dynamicagents/agents-harnesses/think";
 import { freshSandbox } from "../../test/sandbox/do.js";
 import { testPluginContext } from "../../test/helpers.js";
 import {
