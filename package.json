@@ -1,6 +1,6 @@
 {
   "name": "@dynamicagents/agents-plugins",
-  "version": "0.27.1",
+  "version": "0.27.2",
   "description": "Optional, composable capabilities for a Dynamic Agent: browser rendering, a Linux container's tools, git and pull requests on GitHub, and a scratchpad. One subpath per plugin, so a bundle grows only with what it imports.",
   "keywords": [
     "ai-agents",
@@ -75,7 +75,7 @@
     "@cloudflare/computer": "^0.8.0",
     "@cloudflare/think": ">=0.23.0 <0.24.0",
     "@dynamicagents/agents-core": ">=0.29.0 <0.30.0",
-    "@dynamicagents/agents-harnesses": ">=0.1.1 <0.2.0",
+    "@dynamicagents/agents-harnesses": ">=0.1.1 <0.3.0",
     "agents": ">=0.33.0 <0.34.0",
     "ai": "^7.0.88",
     "just-bash": "^3.0.1",
@@ -97,8 +97,8 @@
     "@cloudflare/sandbox": "^1.0.3",
     "@cloudflare/think": "^0.23.0",
     "@cloudflare/vitest-plugin": "^1.13.2",
-    "@dynamicagents/agents-core": "^0.29.1",
-    "@dynamicagents/agents-harnesses": "^0.1.3",
+    "@dynamicagents/agents-core": "^0.29.2",
+    "@dynamicagents/agents-harnesses": "^0.2.0",
     "@dynamicagents/devkit": "^0.1.1",
     "@types/node": "^26.6.12",
     "agents": "^0.33.0",
